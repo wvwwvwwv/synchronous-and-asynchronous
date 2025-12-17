@@ -24,7 +24,7 @@ steps:
       CARGO_TERM_COLOR: always
     commands:
       - apt-get update
-      - apt-get install gcc-multilib
+      - apt-get -y install gcc-multilib
       - rustup default $RUST
       - rustup target add i686-unknown-linux-gnu
       - cargo test --target i686-unknown-linux-gnu
