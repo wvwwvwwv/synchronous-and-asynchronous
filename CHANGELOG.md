@@ -1,5 +1,9 @@
 # Changelog
 
+5.4.2
+
+* Migrate to [`codeberg`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous).
+
 5.4.1
 
 * Optimize `Future` sizes.

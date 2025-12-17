@@ -2,7 +2,6 @@
 
 [![Cargo](https://img.shields.io/crates/v/saa)](https://crates.io/crates/saa)
 ![Crates.io](https://img.shields.io/crates/l/saa)
-![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/wvwwvwwv/synchronous-and-asynchronous/saa.yml?branch=main)
 
 Word-sized low-level synchronization primitives providing both asynchronous and synchronous interfaces.
 
