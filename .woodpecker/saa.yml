@@ -23,6 +23,7 @@ steps:
     environment:
       CARGO_TERM_COLOR: always
     commands:
+      - sudo apt-get install gcc-multilib
       - rustup default $RUST
       - rustup target add i686-unknown-linux-gnu
       - cargo test --target i686-unknown-linux-gnu
