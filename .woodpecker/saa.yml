@@ -14,7 +14,7 @@ steps:
       - cargo test -p examples
       - cargo test --release
       - cargo test --release -p examples
-  small:
+  32-bit:
     when:
       event: [push, pull_request]
       matrix:
