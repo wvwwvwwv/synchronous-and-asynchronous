@@ -14,6 +14,19 @@ steps:
       - cargo test -p examples
       - cargo test --release
       - cargo test --release -p examples
+  small:
+    when:
+      event: [push, pull_request]
+      matrix:
+        RUST: nightly
+    image: rust
+    environment:
+      CARGO_TERM_COLOR: always
+    commands:
+      - rustup default $RUST
+      - rustup target add i686-unknown-linux-gnu
+      - cargo test --target i686-unknown-linux-gnu
+      - cargo test --target i686-unknown-linux-gnu -p examples
   linter:
     when:
       event: [push, pull_request]
@@ -24,6 +37,8 @@ steps:
       CARGO_TERM_COLOR: always
     commands:
       - rustup default $RUST
+      - rustup component add rustfmt
+      - rustup component add clippy
       - cargo fmt -- --check
       - cargo fmt -p examples --check
       - cargo clippy --all
@@ -39,6 +54,7 @@ steps:
       CARGO_TERM_COLOR: always
     commands:
       - rustup default $RUST
+      - rustup component add miri
       - cargo miri test
   loom:
     when:
