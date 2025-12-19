@@ -46,6 +46,7 @@ steps:
       - cargo clippy --all
       - cargo clippy -p examples --all
       - cargo test --features lock_api
+      - cargo doc --document-private-items
   miri:
     when:
       event: [push, pull_request]
