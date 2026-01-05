@@ -42,7 +42,6 @@ assert!(lock.clear_poison());
 async {
     assert!(lock.share_async().await);
     assert!(lock.release_share());
-    
     assert!(lock.lock_async().await);
     assert!(lock.release_lock());
 };
@@ -60,31 +59,31 @@ use saa::{Mutex, RwLock, lock_async, read_async, write_async};
 fn example() {
     let mutex: Mutex<usize> = Mutex::new(0);
     let rwlock: RwLock<usize> = RwLock::new(0);
-    
+
     let mut mutex_guard = mutex.lock();
     assert_eq!(*mutex_guard, 0);
     *mutex_guard += 1;
     assert_eq!(*mutex_guard, 1);
     drop(mutex_guard);
-    
+
     let mut write_guard = rwlock.write();
     assert_eq!(*write_guard, 0);
     *write_guard += 1;
     drop(write_guard);
-    
+
     let read_guard = rwlock.read();
     assert_eq!(*read_guard, 1);
     drop(read_guard);
-    
+
     async {
         let mutex_guard = lock_async(&mutex).await;
         assert_eq!(*mutex_guard, 1);
         drop(mutex_guard);
-        
+
         let mut write_guard = write_async(&rwlock).await;
         *write_guard += 1;
         drop(write_guard);
-        
+
         let reader_guard = read_async(&rwlock).await;
         assert_eq!(*reader_guard, 2);
         drop(reader_guard);
