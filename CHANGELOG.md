@@ -1,5 +1,9 @@
 # Changelog
 
+5.4.3
+
+* Use `spin_loop()`.
+
 5.4.2
 
 * Migrate to [`codeberg`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous).

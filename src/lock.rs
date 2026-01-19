@@ -1,6 +1,7 @@
 //! [`Lock`] is a low-level locking primitive for both synchronous and asynchronous operations.
 
 use std::fmt;
+use std::hint::spin_loop;
 use std::pin::Pin;
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicUsize;
@@ -66,7 +67,7 @@ impl Lock {
     const POISONED: u8 = 2_u8;
 
     /// Maximum spin count before waiting.
-    const MAX_SPIN_COUNT: usize = 128;
+    const MAX_SPIN_COUNT: usize = 2048;
 
     /// Creates a new [`Lock`].
     ///
@@ -700,14 +701,12 @@ impl Lock {
             return (Self::ACQUIRED, 0);
         };
         let mut result = Self::NOT_ACQUIRED;
-        for spin_count in 0..Self::MAX_SPIN_COUNT {
+        for _ in 0..Self::MAX_SPIN_COUNT {
             (result, state) = self.try_lock_internal(state);
             if result != Self::NOT_ACQUIRED {
                 return (result, state);
             }
-            if spin_count % 4 == 0 {
-                yield_now();
-            }
+            spin_loop();
         }
         (result, state)
     }
@@ -744,14 +743,12 @@ impl Lock {
             return (Self::ACQUIRED, 0);
         };
         let mut result = Self::NOT_ACQUIRED;
-        for spin_count in 0..Self::MAX_SPIN_COUNT {
+        for _ in 0..Self::MAX_SPIN_COUNT {
             (result, state) = self.try_share_internal(state);
             if result != Self::NOT_ACQUIRED {
                 return (result, state);
             }
-            if spin_count % 4 == 0 {
-                yield_now();
-            }
+            spin_loop();
         }
         (result, state)
     }
