@@ -1,6 +1,7 @@
 //! [`Lock`] is a low-level locking primitive for both synchronous and asynchronous operations.
 
 use std::fmt;
+#[cfg(not(feature = "loom"))]
 use std::hint::spin_loop;
 use std::pin::Pin;
 #[cfg(not(feature = "loom"))]
@@ -9,6 +10,8 @@ use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release};
 #[cfg(not(feature = "loom"))]
 use std::thread::yield_now;
 
+#[cfg(feature = "loom")]
+use loom::hint::spin_loop;
 #[cfg(feature = "loom")]
 use loom::sync::atomic::AtomicUsize;
 #[cfg(feature = "loom")]
@@ -67,7 +70,10 @@ impl Lock {
     const POISONED: u8 = 2_u8;
 
     /// Maximum spin count before waiting.
+    #[cfg(not(feature = "loom"))]
     const MAX_SPIN_COUNT: usize = 2048;
+    #[cfg(feature = "loom")]
+    const MAX_SPIN_COUNT: usize = 1;
 
     /// Creates a new [`Lock`].
     ///
@@ -322,7 +328,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn try_lock(&self) -> bool {
-        self.try_lock_internal(self.state.load(Acquire)).0 == Self::ACQUIRED
+        self.try_lock_internal_spin().0 == Self::ACQUIRED
     }
 
     /// Acquires a shared lock asynchronously.
@@ -469,7 +475,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn try_share(&self) -> bool {
-        self.try_share_internal(self.state.load(Acquire)).0 == Self::ACQUIRED
+        self.try_share_internal_spin().0 == Self::ACQUIRED
     }
 
     /// Registers a [`Pager`] to allow it to get an exclusive lock or a shared lock remotely.
