@@ -2,6 +2,7 @@
 
 use std::cell::UnsafeCell;
 use std::future::Future;
+use std::hint::spin_loop;
 use std::marker::PhantomPinned;
 use std::mem::align_of;
 use std::pin::Pin;
@@ -87,6 +88,12 @@ const _ENTRY_ALIGN_ASSERT: () = assert!(align_of::<Entry>() == 8);
 const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_ALIGNMENT / 2);
 
 impl WaitQueue {
+    /// Maximum spin count before waiting.
+    #[cfg(not(feature = "loom"))]
+    pub(crate) const MAX_SPIN_COUNT: usize = 1024;
+    #[cfg(feature = "loom")]
+    pub(crate) const MAX_SPIN_COUNT: usize = 1;
+
     /// Virtual alignment of the wait queue.
     #[cfg(not(feature = "loom"))]
     pub(crate) const VIRTUAL_ALIGNMENT: usize = 128;
@@ -485,6 +492,13 @@ impl Entry {
             return Self::ERROR_WRONG_MODE;
         };
 
+        for _ in 0..WaitQueue::MAX_SPIN_COUNT {
+            if let Some(result) = self.try_consume_result() {
+                return result;
+            }
+            spin_loop();
+        }
+
         loop {
             if let Some(result) = self.try_consume_result() {
                 return result;
@@ -573,8 +587,11 @@ impl Entry {
             return Poll::Ready(Self::ERROR_WRONG_MODE);
         };
 
-        if let Some(result) = self.try_consume_result() {
-            return Poll::Ready(result);
+        for _ in 0..WaitQueue::MAX_SPIN_COUNT {
+            if let Some(result) = self.try_consume_result() {
+                return Poll::Ready(result);
+            }
+            spin_loop();
         }
 
         let mut this_waker = None;

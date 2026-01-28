@@ -1,5 +1,9 @@
 # Changelog
 
+5.4.4
+
+* Optimize result polling by using `spin_loop()`.
+
 5.4.3
 
 * Use `spin_loop()`.

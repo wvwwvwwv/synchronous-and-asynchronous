@@ -69,12 +69,6 @@ impl Lock {
     /// Poisoned error code.
     const POISONED: u8 = 2_u8;
 
-    /// Maximum spin count before waiting.
-    #[cfg(not(feature = "loom"))]
-    const MAX_SPIN_COUNT: usize = 2048;
-    #[cfg(feature = "loom")]
-    const MAX_SPIN_COUNT: usize = 1;
-
     /// Creates a new [`Lock`].
     ///
     /// # Examples
@@ -707,7 +701,7 @@ impl Lock {
             return (Self::ACQUIRED, 0);
         };
         let mut result = Self::NOT_ACQUIRED;
-        for _ in 0..Self::MAX_SPIN_COUNT {
+        for _ in 0..WaitQueue::MAX_SPIN_COUNT {
             (result, state) = self.try_lock_internal(state);
             if result != Self::NOT_ACQUIRED {
                 return (result, state);
@@ -749,7 +743,7 @@ impl Lock {
             return (Self::ACQUIRED, 0);
         };
         let mut result = Self::NOT_ACQUIRED;
-        for _ in 0..Self::MAX_SPIN_COUNT {
+        for _ in 0..WaitQueue::MAX_SPIN_COUNT {
             (result, state) = self.try_share_internal(state);
             if result != Self::NOT_ACQUIRED {
                 return (result, state);
