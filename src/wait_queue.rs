@@ -92,6 +92,9 @@ const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_
 
 impl WaitQueue {
     /// Maximum spin count before waiting.
+    ///
+    /// `spin_loop()` takes 5ns - 20ns depending on the CPU architecture; therefore, threads may
+    /// spin for ~20us.
     #[cfg(not(feature = "loom"))]
     pub(crate) const SPIN_COUNT: usize = 1024;
     #[cfg(feature = "loom")]
