@@ -2,6 +2,7 @@
 
 use std::cell::UnsafeCell;
 use std::future::Future;
+#[cfg(not(feature = "loom"))]
 use std::hint::spin_loop;
 use std::marker::PhantomPinned;
 use std::mem::align_of;
@@ -14,6 +15,8 @@ use std::task::{Context, Poll, Waker};
 #[cfg(not(feature = "loom"))]
 use std::thread::{Thread, current, park, yield_now};
 
+#[cfg(feature = "loom")]
+use loom::hint::spin_loop;
 #[cfg(feature = "loom")]
 use loom::sync::atomic::{AtomicPtr, AtomicU16};
 #[cfg(feature = "loom")]
@@ -90,9 +93,9 @@ const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_
 impl WaitQueue {
     /// Maximum spin count before waiting.
     #[cfg(not(feature = "loom"))]
-    pub(crate) const MAX_SPIN_COUNT: usize = 1024;
+    pub(crate) const SPIN_COUNT: usize = 1024;
     #[cfg(feature = "loom")]
-    pub(crate) const MAX_SPIN_COUNT: usize = 1;
+    pub(crate) const SPIN_COUNT: usize = 1;
 
     /// Virtual alignment of the wait queue.
     #[cfg(not(feature = "loom"))]
@@ -492,16 +495,12 @@ impl Entry {
             return Self::ERROR_WRONG_MODE;
         };
 
-        for _ in 0..WaitQueue::MAX_SPIN_COUNT {
-            if let Some(result) = self.try_consume_result() {
-                return result;
-            }
-            spin_loop();
-        }
-
         loop {
-            if let Some(result) = self.try_consume_result() {
-                return result;
+            for _ in 0..WaitQueue::SPIN_COUNT {
+                if let Some(result) = self.try_consume_result() {
+                    return result;
+                }
+                spin_loop();
             }
 
             let mut this_thread = None;
@@ -531,14 +530,14 @@ impl Entry {
                 if self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET
                     == Self::RESULT_SET
                 {
-                    // The result has been set, so the thread will not be signaled.
-                    yield_now();
+                    // The result has been set, so the thread may not be signaled.
+                    spin_loop();
                 } else {
                     park();
                 }
             } else {
-                // The thread is not set, so we need to yield the thread.
-                yield_now();
+                // The result has been set or the waker flag could not be cleared.
+                spin_loop();
             }
         }
     }
@@ -587,7 +586,7 @@ impl Entry {
             return Poll::Ready(Self::ERROR_WRONG_MODE);
         };
 
-        for _ in 0..WaitQueue::MAX_SPIN_COUNT {
+        for _ in 0..WaitQueue::SPIN_COUNT {
             if let Some(result) = self.try_consume_result() {
                 return Poll::Ready(result);
             }

@@ -1,17 +1,17 @@
 //! Define base operations for synchronization primitives.
 
+#[cfg(not(feature = "loom"))]
+use std::hint::spin_loop;
 use std::pin::{Pin, pin};
 use std::ptr::{addr_of, null, with_exposed_provenance};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-#[cfg(not(feature = "loom"))]
-use std::thread::yield_now;
 
 #[cfg(feature = "loom")]
-use loom::sync::atomic::AtomicUsize;
+use loom::hint::spin_loop;
 #[cfg(feature = "loom")]
-use loom::thread::yield_now;
+use loom::sync::atomic::AtomicUsize;
 
 use crate::opcode::Opcode;
 use crate::wait_queue::{Entry, WaitQueue};
@@ -284,7 +284,7 @@ pub(crate) trait SyncPrimitive: Sized {
         loop {
             if state & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
                 // Another thread is processing the wait queue.
-                yield_now();
+                spin_loop();
                 state = this.state().load(Acquire);
             } else if state & WaitQueue::ADDR_MASK == 0 {
                 // The wait queue is empty.
@@ -314,7 +314,7 @@ pub(crate) trait SyncPrimitive: Sized {
         if need_completion {
             // The entry was removed by another thread, so it will be completed.
             while !entry.result_finalized() {
-                yield_now();
+                spin_loop();
             }
             this.release_loop(state, entry.opcode());
         }

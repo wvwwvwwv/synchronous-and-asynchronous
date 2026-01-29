@@ -7,15 +7,11 @@ use std::pin::Pin;
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release};
-#[cfg(not(feature = "loom"))]
-use std::thread::yield_now;
 
 #[cfg(feature = "loom")]
 use loom::hint::spin_loop;
 #[cfg(feature = "loom")]
 use loom::sync::atomic::AtomicUsize;
-#[cfg(feature = "loom")]
-use loom::thread::yield_now;
 
 use crate::Pager;
 use crate::opcode::Opcode;
@@ -322,7 +318,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn try_lock(&self) -> bool {
-        self.try_lock_internal_spin().0 == Self::ACQUIRED
+        self.try_lock_internal(self.state.load(Acquire)).0 == Self::ACQUIRED
     }
 
     /// Acquires a shared lock asynchronously.
@@ -469,7 +465,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn try_share(&self) -> bool {
-        self.try_share_internal_spin().0 == Self::ACQUIRED
+        self.try_share_internal(self.state.load(Acquire)).0 == Self::ACQUIRED
     }
 
     /// Registers a [`Pager`] to allow it to get an exclusive lock or a shared lock remotely.
@@ -701,7 +697,7 @@ impl Lock {
             return (Self::ACQUIRED, 0);
         };
         let mut result = Self::NOT_ACQUIRED;
-        for _ in 0..WaitQueue::MAX_SPIN_COUNT {
+        for _ in 0..WaitQueue::SPIN_COUNT {
             (result, state) = self.try_lock_internal(state);
             if result != Self::NOT_ACQUIRED {
                 return (result, state);
@@ -743,7 +739,7 @@ impl Lock {
             return (Self::ACQUIRED, 0);
         };
         let mut result = Self::NOT_ACQUIRED;
-        for _ in 0..WaitQueue::MAX_SPIN_COUNT {
+        for _ in 0..WaitQueue::SPIN_COUNT {
             (result, state) = self.try_share_internal(state);
             if result != Self::NOT_ACQUIRED {
                 return (result, state);
@@ -782,7 +778,7 @@ impl Lock {
             }
             if state & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
                 // This only happens when an asynchronous task is being cancelled.
-                yield_now();
+                spin_loop();
                 state = self.state.load(Relaxed);
                 continue;
             }

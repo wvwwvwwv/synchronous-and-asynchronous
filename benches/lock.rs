@@ -1,4 +1,4 @@
-use std::hint::black_box;
+use std::hint::{black_box, spin_loop};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::{Acquire, Release};
@@ -74,6 +74,21 @@ fn shared_shared_unlock_unlock(c: &mut Criterion) {
     });
 }
 
+fn spin_try_lock(c: &mut Criterion) {
+    c.bench_function("spin_try_lock", |b| {
+        b.iter_custom(|iters| {
+            let lock = Lock::default();
+            lock.lock_sync();
+            let now = Instant::now();
+            for _ in 0..iters {
+                assert!(!lock.try_lock());
+                spin_loop();
+            }
+            now.elapsed()
+        });
+    });
+}
+
 fn wait_awake(c: &mut Criterion) {
     c.bench_function("wait_awake", |b| {
         b.iter_custom(|iters| {
@@ -140,10 +155,10 @@ macro_rules! multi_threaded {
     };
 }
 
-multi_threaded!(multi_threaded_2_256, 2, 256);
-multi_threaded!(multi_threaded_2_65536, 2, 65536);
-multi_threaded!(multi_threaded_8_256, 8, 256);
-multi_threaded!(multi_threaded_8_65536, 8, 65536);
+multi_threaded!(multi_threaded_4_256, 4, 256);
+multi_threaded!(multi_threaded_4_65536, 4, 65536);
+multi_threaded!(multi_threaded_16_256, 16, 256);
+multi_threaded!(multi_threaded_16_65536, 16, 65536);
 
 criterion_group!(
     lock,
@@ -152,10 +167,11 @@ criterion_group!(
     exclusive_unlock_async_with,
     exclusive_unlock_sync_with,
     shared_shared_unlock_unlock,
+    spin_try_lock,
     wait_awake,
-    multi_threaded_2_256,
-    multi_threaded_2_65536,
-    multi_threaded_8_256,
-    multi_threaded_8_65536,
+    multi_threaded_4_256,
+    multi_threaded_4_65536,
+    multi_threaded_16_256,
+    multi_threaded_16_65536,
 );
 criterion_main!(lock);
