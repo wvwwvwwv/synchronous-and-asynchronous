@@ -4,7 +4,7 @@
 #![deny(unsafe_code)]
 
 use std::pin::{Pin, pin};
-use std::ptr::{from_ref, null_mut, without_provenance_mut};
+use std::ptr::{null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed};
@@ -553,13 +553,13 @@ impl Gate {
                 }
                 State::Sealed => {
                     Entry::set_result(
-                        from_ref(pager.wait_queue().entry()),
+                        pager.wait_queue().entry_ptr(),
                         Self::into_u8(State::Sealed, Some(Error::Sealed)),
                     );
                 }
                 State::Open => {
                     Entry::set_result(
-                        from_ref(pager.wait_queue().entry()),
+                        pager.wait_queue().entry_ptr(),
                         Self::into_u8(State::Open, None),
                     );
                 }
@@ -597,11 +597,12 @@ impl SyncPrimitive for Gate {
     }
 
     #[inline]
-    fn drop_wait_queue_entry(entry: &Entry) {
-        if entry.try_consume_result().is_none() {
-            let this: &Self = entry.sync_primitive_ref();
-            this.wake_all(None, Some(Error::SpuriousFailure));
-            entry.acknowledge_result_sync();
+    fn drop_wait_queue_entry(entry_ptr: *const Entry) {
+        let entry_ref = Entry::entry_ref(entry_ptr);
+        if entry_ref.try_consume_result().is_none() {
+            let this_ref: &Self = Entry::entry_ref(entry_ptr).sync_primitive_ref();
+            this_ref.wake_all(None, Some(Error::SpuriousFailure));
+            entry_ref.acknowledge_result_sync();
         }
     }
 }

@@ -4,7 +4,7 @@ use std::fmt;
 #[cfg(not(feature = "loom"))]
 use std::hint::spin_loop;
 use std::pin::Pin;
-use std::ptr::{from_ref, null_mut, without_provenance_mut};
+use std::ptr::{null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release};
@@ -534,7 +534,7 @@ impl Lock {
                 }
             };
             if result == Self::ACQUIRED || result == Self::POISONED {
-                Entry::set_result(from_ref(pager.wait_queue().entry()), result);
+                Entry::set_result(pager.wait_queue().entry_ptr(), result);
                 break;
             }
 
@@ -860,8 +860,8 @@ impl SyncPrimitive for Lock {
     }
 
     #[inline]
-    fn drop_wait_queue_entry(entry: &Entry) {
-        Self::force_remove_wait_queue_entry(entry);
+    fn drop_wait_queue_entry(entry_ptr: *const Entry) {
+        Self::force_remove_wait_queue_entry(entry_ptr);
     }
 }
 

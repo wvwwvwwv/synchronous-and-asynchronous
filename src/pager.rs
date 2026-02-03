@@ -22,7 +22,6 @@ pub struct Pager<'s, S: SyncResult> {
     /// The [`Pager`] cannot be unpinned.
     _pinned: PhantomPinned,
 }
-
 /// Errors that can occur when using a [`Pager`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -129,7 +128,7 @@ impl<'s, S: SyncResult> Pager<'s, S> {
         if !self.is_registered() {
             return S::to_result(0, Some(Error::NotRegistered));
         }
-        let result = self.wait_queue().entry().poll_result_sync();
+        let result = Entry::entry_ref(self.wait_queue().entry_ptr()).poll_result_sync();
         if result == Entry::ERROR_WRONG_MODE {
             return S::to_result(result, Some(Error::WrongMode));
         }
@@ -164,7 +163,7 @@ impl<'s, S: SyncResult> Pager<'s, S> {
         if !self.is_registered() {
             return S::to_result(0, Some(Error::NotRegistered));
         }
-        if let Some(result) = self.wait_queue().entry().try_consume_result() {
+        if let Some(result) = Entry::entry_ref(self.wait_queue().entry_ptr()).try_consume_result() {
             S::to_result(result, None)
         } else {
             S::to_result(0, Some(Error::NotReady))

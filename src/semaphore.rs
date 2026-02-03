@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::ptr::{from_ref, null_mut, without_provenance_mut};
+use std::ptr::{null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, Acquire, Relaxed, Release};
@@ -452,7 +452,7 @@ impl Semaphore {
         loop {
             let (result, state) = self.try_acquire_internal(count);
             if result {
-                Entry::set_result(from_ref(pager.wait_queue().entry()), 0);
+                Entry::set_result(pager.wait_queue().entry_ptr(), 0);
                 break;
             }
             if self.try_push_wait_queue_entry(pager.wait_queue(), state) {
@@ -578,8 +578,8 @@ impl SyncPrimitive for Semaphore {
     }
 
     #[inline]
-    fn drop_wait_queue_entry(entry: &Entry) {
-        Self::force_remove_wait_queue_entry(entry);
+    fn drop_wait_queue_entry(entry_ptr: *const Entry) {
+        Self::force_remove_wait_queue_entry(entry_ptr);
     }
 }
 

@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::pin::{Pin, pin};
-use std::ptr::{from_ref, null_mut, without_provenance_mut};
+use std::ptr::{null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed};
@@ -231,7 +231,7 @@ impl Barrier {
                         }
 
                         // `1` means that the task is the last one to count down the barrier.
-                        Entry::set_result(from_ref(wait_queue.entry()), 1);
+                        Entry::set_result(wait_queue.entry_ptr(), 1);
                         return None;
                     }
                     Err(new_state) => state = new_state,
@@ -240,8 +240,7 @@ impl Barrier {
                 let anchor_ptr = wait_queue.anchor_ptr().0;
                 debug_assert_eq!(anchor_ptr.addr() & (!WaitQueue::ADDR_MASK), 0);
 
-                wait_queue
-                    .entry()
+                Entry::entry_ref(wait_queue.entry_ptr())
                     .update_next_entry_anchor_ptr(WaitQueue::to_anchor_ptr(state));
 
                 // Count down here.
@@ -255,7 +254,7 @@ impl Barrier {
                 {
                     Ok(_) => {
                         // The entry cannot be dropped until the result is acknowledged.
-                        wait_queue.entry().set_pollable();
+                        Entry::entry_ref(wait_queue.entry_ptr()).set_pollable();
                         begin_wait();
                         return None;
                     }
@@ -304,8 +303,8 @@ impl SyncPrimitive for Barrier {
     }
 
     #[inline]
-    fn drop_wait_queue_entry(entry: &Entry) {
-        Self::force_remove_wait_queue_entry(entry);
+    fn drop_wait_queue_entry(entry_ptr: *const Entry) {
+        Self::force_remove_wait_queue_entry(entry_ptr);
     }
 }
 

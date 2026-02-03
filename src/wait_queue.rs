@@ -69,7 +69,7 @@ pub(crate) struct Entry {
     /// Monitors the result.
     monitor: Monitor,
     /// Context cleanup function when a [`WaitQueue`] is cancelled.
-    drop_callback: fn(&Self),
+    drop_callback: fn(*const Self),
     /// Address of the corresponding synchronization primitive.
     addr: AtomicPtr<()>,
     /// Offset of the entry within the wait queue.
@@ -176,7 +176,7 @@ impl WaitQueue {
         if entry_ptr.is_null() {
             false
         } else {
-            unsafe { (*entry_ptr).pollable.load(Acquire) }
+            Entry::entry_ref(entry_ptr).pollable.load(Acquire)
         }
     }
 
@@ -192,10 +192,10 @@ impl WaitQueue {
         unsafe { Pin::new_unchecked(&*wait_queue_ptr) }
     }
 
-    /// Returns a reference to the entry.
+    /// Returns a pointer to the entry.
     #[inline]
-    pub(crate) fn entry(&self) -> &Entry {
-        unsafe { &*Self::to_entry_ptr(self.anchor_ptr().0) }
+    pub(crate) fn entry_ptr(&self) -> *const Entry {
+        Self::to_entry_ptr(self.anchor_ptr().0)
     }
 
     /// Returns the entry pointer derived from the anchor pointer.
@@ -286,7 +286,7 @@ impl Future for Pin<&'_ WaitQueue> {
 
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.entry().poll_result_async(cx)
+        Entry::entry_ref(self.entry_ptr()).poll_result_async(cx)
     }
 }
 
@@ -306,11 +306,16 @@ impl Entry {
     /// Indicates that a result is finalized.
     const RESULT_FINALIZED: u16 = 1_u16 << (u8::BITS + 2);
 
+    /// Returns a reference to the [`Entry`].
+    pub(crate) fn entry_ref<'e>(entry_ptr: *const Entry) -> &'e Entry {
+        unsafe { &(*entry_ptr) }
+    }
+
     /// Returns the anchor pointer derived from the entry pointer.
     #[inline]
     pub(crate) fn to_wait_queue_ptr(entry_ptr: *const Self) -> *const WaitQueue {
         entry_ptr
-            .map_addr(|addr| addr - unsafe { usize::from((*entry_ptr).offset) })
+            .map_addr(|addr| addr - usize::from(Self::entry_ref(entry_ptr).offset))
             .cast::<WaitQueue>()
     }
 
@@ -374,9 +379,10 @@ impl Entry {
     pub(crate) fn set_prev_ptr(tail_entry_ptr: *const Self) {
         let mut entry_ptr = tail_entry_ptr;
         while !entry_ptr.is_null() {
-            entry_ptr = unsafe {
-                let next_entry_ptr = (*entry_ptr).next_entry_ptr();
-                if let Some(next_entry) = next_entry_ptr.as_ref() {
+            entry_ptr = {
+                let next_entry_ptr = Self::entry_ref(entry_ptr).next_entry_ptr();
+                if !next_entry_ptr.is_null() {
+                    let next_entry = Self::entry_ref(next_entry_ptr);
                     if next_entry.prev_entry_ptr().is_null() {
                         next_entry.update_prev_entry_ptr(entry_ptr);
                     } else {
@@ -399,12 +405,10 @@ impl Entry {
     ) {
         let mut entry_ptr = tail_entry_ptr;
         while !entry_ptr.is_null() {
-            entry_ptr = unsafe {
-                let next_entry_ptr = (*entry_ptr).next_entry_ptr();
-                if set_prev {
-                    if let Some(next_entry) = next_entry_ptr.as_ref() {
-                        next_entry.update_prev_entry_ptr(entry_ptr);
-                    }
+            entry_ptr = {
+                let next_entry_ptr = Self::entry_ref(entry_ptr).next_entry_ptr();
+                if set_prev && !next_entry_ptr.is_null() {
+                    Self::entry_ref(next_entry_ptr).update_prev_entry_ptr(entry_ptr);
                 }
 
                 // The result is set here, so the scope should be protected.
@@ -425,8 +429,8 @@ impl Entry {
     ) {
         let mut entry_ptr = head_entry_ptr;
         while !entry_ptr.is_null() {
-            entry_ptr = unsafe {
-                let prev_entry_ptr = (*entry_ptr).prev_entry_ptr();
+            entry_ptr = {
+                let prev_entry_ptr = Self::entry_ref(entry_ptr).prev_entry_ptr();
                 if f(entry_ptr, prev_entry_ptr) {
                     return;
                 }
@@ -628,14 +632,15 @@ impl Entry {
     /// way that other threads are not allowed to access the memory.
     #[inline]
     fn prepare_drop(entry_ptr: *mut Self) {
-        let this = unsafe { &*entry_ptr };
         // The wait queue entry is pollable and the result is not consumed.
         //
         // The wait queue entry owner may acquire the resource or has already acquired it without
         // knowing it, therefore the resource needs to be released.
-        if this.pollable.load(Acquire) {
-            (this.drop_callback)(this);
-            this.pollable.store(false, Release);
+        unsafe {
+            if (*entry_ptr).pollable.load(Acquire) {
+                ((*entry_ptr).drop_callback)(entry_ptr);
+                (*entry_ptr).pollable.store(false, Release);
+            }
         }
     }
 }
