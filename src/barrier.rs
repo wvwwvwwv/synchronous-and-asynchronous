@@ -5,12 +5,13 @@
 
 use std::fmt;
 use std::pin::{Pin, pin};
+use std::ptr::{from_ref, null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed};
 
 #[cfg(feature = "loom")]
-use loom::sync::atomic::AtomicUsize;
+use loom::sync::atomic::AtomicPtr;
 
 use crate::Pager;
 use crate::opcode::Opcode;
@@ -22,7 +23,7 @@ use crate::wait_queue::{Entry, WaitQueue};
 /// same time.
 pub struct Barrier {
     /// [`Barrier`] state.
-    state: AtomicUsize,
+    state: AtomicPtr<()>,
 }
 
 impl Barrier {
@@ -47,7 +48,7 @@ impl Barrier {
     pub fn with_count(count: usize) -> Self {
         let adjusted_count = Self::MAX_TASKS.min(count);
         Self {
-            state: AtomicUsize::new(adjusted_count),
+            state: AtomicPtr::new(without_provenance_mut(adjusted_count)),
         }
     }
 
@@ -66,7 +67,7 @@ impl Barrier {
     /// ```
     #[inline]
     pub fn count(&self, mo: Ordering) -> usize {
-        self.state.load(mo) & WaitQueue::DATA_MASK
+        self.state.load(mo).addr() & WaitQueue::DATA_MASK
     }
 
     /// Waits until a sufficient number of tasks have reached the barrier.
@@ -188,7 +189,7 @@ impl Barrier {
         let mut state = self.state.load(Acquire);
         let wait_queue = pager.wait_queue();
         loop {
-            let mut count = state & WaitQueue::DATA_MASK;
+            let mut count = state.addr() & WaitQueue::DATA_MASK;
             if count == 0 {
                 // The counter cannot be decremented, therefore wait for the counter to be reset.
                 wait_queue.construct(self, Opcode::Barrier(true), is_sync);
@@ -198,49 +199,56 @@ impl Barrier {
                 state = self.state.load(Acquire);
             } else if count == 1 {
                 // This is the last task to reach the barrier, therefore we can reset the counter.
-                match self.state.compare_exchange(state, 0, Acquire, Acquire) {
+                match self
+                    .state
+                    .compare_exchange(state, null_mut(), Acquire, Acquire)
+                {
                     Ok(value) => {
                         let mut anchor_ptr = WaitQueue::to_anchor_ptr(value);
                         if !anchor_ptr.is_null() {
                             let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
-                            Entry::iter_forward(tail_entry_ptr, false, |entry, _| {
+                            Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {
                                 count += 1;
                                 // `0` means that all the tasks have reached the barrier, but it is
                                 // not the last one.
-                                entry.set_result(0);
+                                Entry::set_result(entry_ptr, 0);
                                 false
                             });
                         }
                         debug_assert!(count <= Self::MAX_TASKS);
 
                         // Wake-up waiting tasks.
-                        anchor_ptr = WaitQueue::to_anchor_ptr(self.state.swap(count, AcqRel));
+                        anchor_ptr = WaitQueue::to_anchor_ptr(
+                            self.state.swap(without_provenance_mut(count), AcqRel),
+                        );
                         if !anchor_ptr.is_null() {
                             let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
-                            Entry::iter_forward(tail_entry_ptr, false, |entry, _| {
+                            Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {
                                 // `2` means that the waiting task needs to retry.
-                                entry.set_result(2);
+                                Entry::set_result(entry_ptr, 2);
                                 false
                             });
                         }
 
                         // `1` means that the task is the last one to count down the barrier.
-                        wait_queue.entry().set_result(1);
+                        Entry::set_result(from_ref(wait_queue.entry()), 1);
                         return None;
                     }
                     Err(new_state) => state = new_state,
                 }
             } else {
                 let anchor_ptr = wait_queue.anchor_ptr().0;
-                let anchor_addr = anchor_ptr.expose_provenance();
-                debug_assert_eq!(anchor_addr & (!WaitQueue::ADDR_MASK), 0);
+                debug_assert_eq!(anchor_ptr.addr() & (!WaitQueue::ADDR_MASK), 0);
 
                 wait_queue
                     .entry()
                     .update_next_entry_anchor_ptr(WaitQueue::to_anchor_ptr(state));
 
                 // Count down here.
-                let next_state = ((state - 1) & (!WaitQueue::ADDR_MASK)) | anchor_addr;
+                let next_state = anchor_ptr
+                    .map_addr(|addr| addr | ((state.addr() - 1) & (!WaitQueue::ADDR_MASK)))
+                    .cast::<()>()
+                    .cast_mut();
                 match self
                     .state
                     .compare_exchange(state, next_state, AcqRel, Acquire)
@@ -261,9 +269,10 @@ impl Barrier {
 impl fmt::Debug for Barrier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state.load(Relaxed);
-        let counter = state & WaitQueue::DATA_MASK;
-        let wait_queue_being_processed = state & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG;
-        let wait_queue_tail_addr = state & WaitQueue::ADDR_MASK;
+        let counter = state.addr() & WaitQueue::DATA_MASK;
+        let wait_queue_being_processed =
+            state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG;
+        let wait_queue_tail_addr = state.addr() & WaitQueue::ADDR_MASK;
         f.debug_struct("WaitQueue")
             .field("state", &state)
             .field("counter", &counter)
@@ -278,14 +287,14 @@ impl Default for Barrier {
     #[inline]
     fn default() -> Self {
         Self {
-            state: AtomicUsize::new(Self::MAX_TASKS),
+            state: AtomicPtr::new(without_provenance_mut(Self::MAX_TASKS)),
         }
     }
 }
 
 impl SyncPrimitive for Barrier {
     #[inline]
-    fn state(&self) -> &AtomicUsize {
+    fn state(&self) -> &AtomicPtr<()> {
         &self.state
     }
 

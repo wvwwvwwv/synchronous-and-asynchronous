@@ -1,5 +1,9 @@
 # Changelog
 
+5.4.6
+
+* Add support for `MIRIFLAGS="-Zmiri-strict-provenance"`.
+
 5.4.4 - 5.4.5
 
 * Optimize result polling by using `spin_loop()`.

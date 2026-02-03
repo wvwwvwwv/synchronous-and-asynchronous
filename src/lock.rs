@@ -4,14 +4,15 @@ use std::fmt;
 #[cfg(not(feature = "loom"))]
 use std::hint::spin_loop;
 use std::pin::Pin;
+use std::ptr::{from_ref, null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release};
 
 #[cfg(feature = "loom")]
 use loom::hint::spin_loop;
 #[cfg(feature = "loom")]
-use loom::sync::atomic::AtomicUsize;
+use loom::sync::atomic::AtomicPtr;
 
 use crate::Pager;
 use crate::opcode::Opcode;
@@ -27,7 +28,7 @@ use crate::wait_queue::{Entry, WaitQueue};
 #[derive(Default)]
 pub struct Lock {
     /// [`Lock`] state.
-    state: AtomicUsize,
+    state: AtomicPtr<()>,
 }
 
 /// Operation mode.
@@ -79,7 +80,7 @@ impl Lock {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            state: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -89,7 +90,7 @@ impl Lock {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            state: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -109,7 +110,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn is_free(&self, mo: Ordering) -> bool {
-        let state = self.state.load(mo);
+        let state = self.state.load(mo).addr();
         state != Self::POISONED_STATE && (state & WaitQueue::DATA_MASK) == 0
     }
 
@@ -130,7 +131,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn is_locked(&self, mo: Ordering) -> bool {
-        (self.state.load(mo) & WaitQueue::DATA_MASK) == WaitQueue::DATA_MASK
+        (self.state.load(mo).addr() & WaitQueue::DATA_MASK) == WaitQueue::DATA_MASK
     }
 
     /// Returns `true` if shared locks are currently held.
@@ -151,7 +152,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn is_shared(&self, mo: Ordering) -> bool {
-        let share_state = self.state.load(mo) & WaitQueue::DATA_MASK;
+        let share_state = self.state.load(mo).addr() & WaitQueue::DATA_MASK;
         share_state != 0 && share_state != WaitQueue::DATA_MASK
     }
 
@@ -172,7 +173,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn is_poisoned(&self, mo: Ordering) -> bool {
-        self.state.load(mo) == Self::POISONED_STATE
+        self.state.load(mo).addr() == Self::POISONED_STATE
     }
 
     /// Acquires an exclusive lock asynchronously.
@@ -517,11 +518,12 @@ impl Lock {
                 Mode::Shared => self.try_share_internal_spin(),
                 Mode::WaitExclusive | Mode::WaitShared => {
                     let state = self.state.load(Acquire);
-                    let result = if state == usize::from(Self::POISONED) {
+                    let result = if state.addr() == usize::from(Self::POISONED) {
                         Self::POISONED
-                    } else if (mode == Mode::WaitExclusive && (state & WaitQueue::DATA_MASK) == 0)
+                    } else if (mode == Mode::WaitExclusive
+                        && (state.addr() & WaitQueue::DATA_MASK) == 0)
                         || (mode == Mode::WaitShared
-                            && (state & WaitQueue::DATA_MASK) < Self::MAX_SHARED_OWNERS)
+                            && (state.addr() & WaitQueue::DATA_MASK) < Self::MAX_SHARED_OWNERS)
                     {
                         // If an available lock is available, return immediately.
                         Self::ACQUIRED
@@ -532,7 +534,7 @@ impl Lock {
                 }
             };
             if result == Self::ACQUIRED || result == Self::POISONED {
-                pager.wait_queue().entry().set_result(result);
+                Entry::set_result(from_ref(pager.wait_queue().entry()), result);
                 break;
             }
 
@@ -570,10 +572,12 @@ impl Lock {
     /// ```
     #[inline]
     pub fn release_lock(&self) -> bool {
-        match self
-            .state
-            .compare_exchange(WaitQueue::DATA_MASK, 0, Release, Relaxed)
-        {
+        match self.state.compare_exchange(
+            without_provenance_mut(WaitQueue::DATA_MASK),
+            null_mut(),
+            Release,
+            Relaxed,
+        ) {
             Ok(_) => true,
             Err(state) => self.release_loop(state, Opcode::Exclusive),
         }
@@ -609,8 +613,8 @@ impl Lock {
     #[inline]
     pub fn poison_lock(&self) -> bool {
         match self.state.compare_exchange(
-            WaitQueue::DATA_MASK,
-            Self::POISONED_STATE,
+            without_provenance_mut(WaitQueue::DATA_MASK),
+            without_provenance_mut(Self::POISONED_STATE),
             Release,
             Relaxed,
         ) {
@@ -643,7 +647,12 @@ impl Lock {
     #[inline]
     pub fn clear_poison(&self) -> bool {
         self.state
-            .compare_exchange(Self::POISONED_STATE, 0, Release, Relaxed)
+            .compare_exchange(
+                without_provenance_mut(Self::POISONED_STATE),
+                null_mut(),
+                Release,
+                Relaxed,
+            )
             .is_ok()
     }
 
@@ -676,8 +685,8 @@ impl Lock {
     #[inline]
     pub fn release_share(&self) -> bool {
         match self.state.fetch_update(Release, Relaxed, |state| {
-            if state != 0 && state <= Self::MAX_SHARED_OWNERS {
-                Some(state - 1)
+            if state.addr() != 0 && state.addr() <= Self::MAX_SHARED_OWNERS {
+                Some(state.map_addr(|addr| addr - 1))
             } else {
                 None
             }
@@ -689,12 +698,14 @@ impl Lock {
 
     /// Tries to acquire an exclusive lock with spin-backoff.
     #[inline]
-    fn try_lock_internal_spin(&self) -> (u8, usize) {
-        let Err(mut state) = self
-            .state
-            .compare_exchange(0, WaitQueue::DATA_MASK, Acquire, Acquire)
-        else {
-            return (Self::ACQUIRED, 0);
+    fn try_lock_internal_spin(&self) -> (u8, *mut ()) {
+        let Err(mut state) = self.state.compare_exchange(
+            null_mut(),
+            without_provenance_mut(WaitQueue::DATA_MASK),
+            Acquire,
+            Acquire,
+        ) else {
+            return (Self::ACQUIRED, null_mut());
         };
         let mut result = Self::NOT_ACQUIRED;
         for _ in 0..WaitQueue::SPIN_COUNT {
@@ -709,18 +720,20 @@ impl Lock {
 
     /// Tries to acquire an exclusive lock.
     #[inline]
-    fn try_lock_internal(&self, mut state: usize) -> (u8, usize) {
+    fn try_lock_internal(&self, mut state: *mut ()) -> (u8, *mut ()) {
         loop {
-            if state == Self::POISONED_STATE {
+            if state.addr() == Self::POISONED_STATE {
                 return (Self::POISONED, state);
-            } else if state != 0 {
+            } else if state.addr() != 0 {
                 return (Self::NOT_ACQUIRED, state);
             }
-            match self
-                .state
-                .compare_exchange(0, WaitQueue::DATA_MASK, Acquire, Acquire)
-            {
-                Ok(_) => return (Self::ACQUIRED, 0),
+            match self.state.compare_exchange(
+                null_mut(),
+                without_provenance_mut(WaitQueue::DATA_MASK),
+                Acquire,
+                Acquire,
+            ) {
+                Ok(_) => return (Self::ACQUIRED, null_mut()),
                 Err(new_state) => state = new_state,
             }
         }
@@ -728,15 +741,15 @@ impl Lock {
 
     /// Tries to acquire a shared lock with spin-backoff.
     #[inline]
-    fn try_share_internal_spin(&self) -> (u8, usize) {
+    fn try_share_internal_spin(&self) -> (u8, *mut ()) {
         let Err(mut state) = self.state.fetch_update(Acquire, Acquire, |state| {
-            if state < Self::MAX_SHARED_OWNERS {
-                Some(state + 1)
+            if state.addr() < Self::MAX_SHARED_OWNERS {
+                Some(state.map_addr(|addr| addr + 1))
             } else {
                 None
             }
         }) else {
-            return (Self::ACQUIRED, 0);
+            return (Self::ACQUIRED, null_mut());
         };
         let mut result = Self::NOT_ACQUIRED;
         for _ in 0..WaitQueue::SPIN_COUNT {
@@ -751,52 +764,57 @@ impl Lock {
 
     /// Tries to acquire a shared lock.
     #[inline]
-    fn try_share_internal(&self, mut state: usize) -> (u8, usize) {
+    fn try_share_internal(&self, mut state: *mut ()) -> (u8, *mut ()) {
         loop {
-            if state == Self::POISONED_STATE {
+            if state.addr() == Self::POISONED_STATE {
                 return (Self::POISONED, state);
-            } else if state >= Self::MAX_SHARED_OWNERS {
+            } else if state.addr() >= Self::MAX_SHARED_OWNERS {
                 return (Self::NOT_ACQUIRED, state);
             }
-            match self
-                .state
-                .compare_exchange(state, state + 1, Acquire, Acquire)
-            {
-                Ok(_) => return (Self::ACQUIRED, 0),
+            match self.state.compare_exchange(
+                state,
+                state.map_addr(|addr| addr + 1),
+                Acquire,
+                Acquire,
+            ) {
+                Ok(_) => return (Self::ACQUIRED, null_mut()),
                 Err(new_state) => state = new_state,
             }
         }
     }
 
     /// Poisons the lock.
-    fn poison_lock_internal(&self, mut state: usize) -> bool {
+    fn poison_lock_internal(&self, mut state: *mut ()) -> bool {
         loop {
-            if state == Self::POISONED_STATE || state & WaitQueue::DATA_MASK != WaitQueue::DATA_MASK
+            if state.addr() == Self::POISONED_STATE
+                || state.addr() & WaitQueue::DATA_MASK != WaitQueue::DATA_MASK
             {
                 // Already poisoned or the lock is not held exclusively by the current thread.
                 return false;
             }
-            if state & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
+            if state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
                 // This only happens when an asynchronous task is being cancelled.
                 spin_loop();
                 state = self.state.load(Relaxed);
                 continue;
             }
 
-            match self
-                .state
-                .compare_exchange(state, Self::POISONED_STATE, AcqRel, Relaxed)
-            {
+            match self.state.compare_exchange(
+                state,
+                without_provenance_mut(Self::POISONED_STATE),
+                AcqRel,
+                Relaxed,
+            ) {
                 Ok(prev_state) => {
                     // A possible data race where the lock is being poisoned before the one that
                     // woke up the current lock owner has finished processing the wait queue is
                     // prevented by the wait queue processing method itself; `model.rs` proves it.
-                    debug_assert_eq!(prev_state & WaitQueue::LOCKED_FLAG, 0);
+                    debug_assert_eq!(prev_state.addr() & WaitQueue::LOCKED_FLAG, 0);
                     let anchor_ptr = WaitQueue::to_anchor_ptr(prev_state);
                     if !anchor_ptr.is_null() {
                         let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
-                        Entry::iter_forward(tail_entry_ptr, false, |entry, _| {
-                            entry.set_result(Self::POISONED);
+                        Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {
+                            Entry::set_result(entry_ptr, Self::POISONED);
                             false
                         });
                     }
@@ -812,12 +830,13 @@ impl Lock {
 impl fmt::Debug for Lock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state.load(Relaxed);
-        let lock_share_state = state & WaitQueue::DATA_MASK;
+        let lock_share_state = state.addr() & WaitQueue::DATA_MASK;
         let locked = lock_share_state == WaitQueue::DATA_MASK;
         let share_count = if locked { 0 } else { lock_share_state };
-        let poisoned = state == Self::POISONED_STATE;
-        let wait_queue_being_processed = state & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG;
-        let wait_queue_tail_addr = state & WaitQueue::ADDR_MASK;
+        let poisoned = state.addr() == Self::POISONED_STATE;
+        let wait_queue_being_processed =
+            state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG;
+        let wait_queue_tail_addr = state.addr() & WaitQueue::ADDR_MASK;
         f.debug_struct("WaitQueue")
             .field("state", &state)
             .field("locked", &locked)
@@ -831,7 +850,7 @@ impl fmt::Debug for Lock {
 
 impl SyncPrimitive for Lock {
     #[inline]
-    fn state(&self) -> &AtomicUsize {
+    fn state(&self) -> &AtomicPtr<()> {
         &self.state
     }
 

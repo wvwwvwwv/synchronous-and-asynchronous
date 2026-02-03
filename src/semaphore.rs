@@ -5,12 +5,13 @@
 
 use std::fmt;
 use std::pin::Pin;
+use std::ptr::{from_ref, null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, Acquire, Relaxed, Release};
 
 #[cfg(feature = "loom")]
-use loom::sync::atomic::AtomicUsize;
+use loom::sync::atomic::AtomicPtr;
 
 use crate::Pager;
 use crate::opcode::Opcode;
@@ -23,7 +24,7 @@ use crate::wait_queue::{Entry, WaitQueue};
 #[derive(Default)]
 pub struct Semaphore {
     /// [`Semaphore`] state.
-    state: AtomicUsize,
+    state: AtomicPtr<()>,
 }
 
 impl Semaphore {
@@ -44,7 +45,7 @@ impl Semaphore {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            state: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -54,7 +55,7 @@ impl Semaphore {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            state: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -82,7 +83,7 @@ impl Semaphore {
     pub fn with_permits(permits: usize) -> Self {
         let adjusted_permits = permits.min(Self::MAX_PERMITS);
         Self {
-            state: AtomicUsize::new(Self::MAX_PERMITS - adjusted_permits),
+            state: AtomicPtr::new(without_provenance_mut(Self::MAX_PERMITS - adjusted_permits)),
         }
     }
 
@@ -103,7 +104,7 @@ impl Semaphore {
     #[inline]
     pub fn is_open(&self, mo: Ordering) -> bool {
         let state = self.state.load(mo);
-        (state & WaitQueue::DATA_MASK) != Self::MAX_PERMITS
+        (state.addr() & WaitQueue::DATA_MASK) != Self::MAX_PERMITS
     }
 
     /// Returns `true` if the semaphore is currently closed.
@@ -127,7 +128,7 @@ impl Semaphore {
     /// ```
     #[inline]
     pub fn is_closed(&self, mo: Ordering) -> bool {
-        (self.state.load(mo) & WaitQueue::DATA_MASK) == WaitQueue::DATA_MASK
+        (self.state.load(mo).addr() & WaitQueue::DATA_MASK) == WaitQueue::DATA_MASK
     }
 
     /// Returns the number of available permits.
@@ -146,7 +147,7 @@ impl Semaphore {
     /// ```
     #[inline]
     pub fn available_permits(&self, mo: Ordering) -> usize {
-        Self::MAX_PERMITS - (self.state.load(mo) & WaitQueue::DATA_MASK)
+        Self::MAX_PERMITS - (self.state.load(mo).addr() & WaitQueue::DATA_MASK)
     }
 
     /// Gets a permit from the semaphore asynchronously.
@@ -451,7 +452,7 @@ impl Semaphore {
         loop {
             let (result, state) = self.try_acquire_internal(count);
             if result {
-                pager.wait_queue().entry().set_result(0);
+                Entry::set_result(from_ref(pager.wait_queue().entry()), 0);
                 break;
             }
             if self.try_push_wait_queue_entry(pager.wait_queue(), state) {
@@ -481,7 +482,10 @@ impl Semaphore {
     /// ```
     #[inline]
     pub fn release(&self) -> bool {
-        match self.state.compare_exchange(1, 0, Release, Relaxed) {
+        match self
+            .state
+            .compare_exchange(without_provenance_mut(1), null_mut(), Release, Relaxed)
+        {
             Ok(_) => true,
             Err(state) => self.release_loop(state, Opcode::Semaphore(1)),
         }
@@ -510,10 +514,12 @@ impl Semaphore {
         let Ok(count) = u8::try_from(count) else {
             return false;
         };
-        match self
-            .state
-            .compare_exchange(count as usize, 0, Release, Relaxed)
-        {
+        match self.state.compare_exchange(
+            without_provenance_mut(count as usize),
+            null_mut(),
+            Release,
+            Relaxed,
+        ) {
             Ok(_) => true,
             Err(state) => self.release_loop(state, Opcode::Semaphore(count)),
         }
@@ -521,21 +527,23 @@ impl Semaphore {
 
     /// Tries to acquire a permit.
     #[inline]
-    fn try_acquire_internal(&self, count: u8) -> (bool, usize) {
+    fn try_acquire_internal(&self, count: u8) -> (bool, *mut ()) {
         let mut state = self.state.load(Acquire);
         loop {
-            if state & WaitQueue::ADDR_MASK != 0
-                || (state & WaitQueue::DATA_MASK) + usize::from(count) > Self::MAX_PERMITS
+            if state.addr() & WaitQueue::ADDR_MASK != 0
+                || (state.addr() & WaitQueue::DATA_MASK) + usize::from(count) > Self::MAX_PERMITS
             {
                 // There is a waiting thread, or the semaphore can no longer be shared.
                 return (false, state);
             }
 
-            match self
-                .state
-                .compare_exchange(state, state + usize::from(count), Acquire, Acquire)
-            {
-                Ok(_) => return (true, 0),
+            match self.state.compare_exchange(
+                state,
+                state.map_addr(|addr| addr + usize::from(count)),
+                Acquire,
+                Acquire,
+            ) {
+                Ok(_) => return (true, null_mut()),
                 Err(new_state) => state = new_state,
             }
         }
@@ -545,9 +553,10 @@ impl Semaphore {
 impl fmt::Debug for Semaphore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.state.load(Relaxed);
-        let available_permits = Self::MAX_PERMITS - (state & WaitQueue::DATA_MASK);
-        let wait_queue_being_processed = state & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG;
-        let wait_queue_tail_addr = state & WaitQueue::ADDR_MASK;
+        let available_permits = Self::MAX_PERMITS - (state.addr() & WaitQueue::DATA_MASK);
+        let wait_queue_being_processed =
+            state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG;
+        let wait_queue_tail_addr = state.addr() & WaitQueue::ADDR_MASK;
         f.debug_struct("WaitQueue")
             .field("state", &state)
             .field("available_permits", &available_permits)
@@ -559,7 +568,7 @@ impl fmt::Debug for Semaphore {
 
 impl SyncPrimitive for Semaphore {
     #[inline]
-    fn state(&self) -> &AtomicUsize {
+    fn state(&self) -> &AtomicPtr<()> {
         &self.state
     }
 

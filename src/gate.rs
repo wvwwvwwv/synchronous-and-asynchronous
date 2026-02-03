@@ -4,12 +4,13 @@
 #![deny(unsafe_code)]
 
 use std::pin::{Pin, pin};
+use std::ptr::{from_ref, null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed};
 
 #[cfg(feature = "loom")]
-use loom::sync::atomic::AtomicUsize;
+use loom::sync::atomic::AtomicPtr;
 
 use crate::opcode::Opcode;
 use crate::pager::SyncResult;
@@ -22,7 +23,7 @@ use crate::{Pager, pager};
 #[derive(Debug, Default)]
 pub struct Gate {
     /// [`Gate`] state.
-    state: AtomicUsize,
+    state: AtomicPtr<()>,
 }
 
 /// The state of a [`Gate`].
@@ -83,7 +84,7 @@ impl Gate {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            state: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -93,7 +94,7 @@ impl Gate {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            state: AtomicUsize::new(0),
+            state: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -113,7 +114,7 @@ impl Gate {
     /// ```
     #[inline]
     pub fn state(&self, mo: Ordering) -> State {
-        State::from(self.state.load(mo) & WaitQueue::DATA_MASK)
+        State::from(self.state.load(mo).addr() & WaitQueue::DATA_MASK)
     }
 
     /// Resets the [`Gate`] to its initial state if it is not in a [`Controlled`](State::Controlled)
@@ -138,15 +139,17 @@ impl Gate {
     #[inline]
     pub fn reset(&self) -> Option<State> {
         match self.state.fetch_update(Relaxed, Relaxed, |value| {
-            let state = State::from(value & WaitQueue::DATA_MASK);
+            let state = State::from(value.addr() & WaitQueue::DATA_MASK);
             if state == State::Controlled {
                 None
             } else {
-                debug_assert_eq!(value & WaitQueue::ADDR_MASK, 0);
-                Some((value & WaitQueue::ADDR_MASK) | u8::from(state) as usize)
+                debug_assert_eq!(value.addr() & WaitQueue::ADDR_MASK, 0);
+                Some(
+                    value.map_addr(|addr| (addr & WaitQueue::ADDR_MASK) | u8::from(state) as usize),
+                )
             }
         }) {
-            Ok(state) => Some(State::from(state & WaitQueue::DATA_MASK)),
+            Ok(state) => Some(State::from(state.addr() & WaitQueue::DATA_MASK)),
             Err(_) => None,
         }
     }
@@ -512,21 +515,21 @@ impl Gate {
     fn wake_all(&self, next_state: Option<State>, error: Option<Error>) -> (State, usize) {
         match self.state.fetch_update(AcqRel, Acquire, |value| {
             if let Some(new_value) = next_state {
-                Some(u8::from(new_value) as usize)
+                Some(without_provenance_mut(u8::from(new_value) as usize))
             } else {
-                Some(value & WaitQueue::DATA_MASK)
+                Some(value.map_addr(|addr| addr & WaitQueue::DATA_MASK))
             }
         }) {
             Ok(value) | Err(value) => {
                 let mut count = 0;
-                let prev_state = State::from(value & WaitQueue::DATA_MASK);
+                let prev_state = State::from(value.addr() & WaitQueue::DATA_MASK);
                 let next_state = next_state.unwrap_or(prev_state);
                 let result = Self::into_u8(next_state, error);
                 let anchor_ptr = WaitQueue::to_anchor_ptr(value);
                 if !anchor_ptr.is_null() {
                     let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
-                    Entry::iter_forward(tail_entry_ptr, false, |entry, _| {
-                        entry.set_result(result);
+                    Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {
+                        Entry::set_result(entry_ptr, result);
                         count += 1;
                         false
                     });
@@ -541,7 +544,7 @@ impl Gate {
     fn push_wait_queue_entry<F: FnOnce()>(&self, pager: &mut Pin<&mut Pager<Self>>, begin_wait: F) {
         loop {
             let state = self.state.load(Acquire);
-            match State::from(state & WaitQueue::DATA_MASK) {
+            match State::from(state.addr() & WaitQueue::DATA_MASK) {
                 State::Controlled => {
                     if !self.try_push_wait_queue_entry(pager.wait_queue(), state) {
                         continue;
@@ -549,16 +552,16 @@ impl Gate {
                     begin_wait();
                 }
                 State::Sealed => {
-                    pager
-                        .wait_queue()
-                        .entry()
-                        .set_result(Self::into_u8(State::Sealed, Some(Error::Sealed)));
+                    Entry::set_result(
+                        from_ref(pager.wait_queue().entry()),
+                        Self::into_u8(State::Sealed, Some(Error::Sealed)),
+                    );
                 }
                 State::Open => {
-                    pager
-                        .wait_queue()
-                        .entry()
-                        .set_result(Self::into_u8(State::Open, None));
+                    Entry::set_result(
+                        from_ref(pager.wait_queue().entry()),
+                        Self::into_u8(State::Open, None),
+                    );
                 }
             }
             break;
@@ -575,7 +578,7 @@ impl Gate {
 impl Drop for Gate {
     #[inline]
     fn drop(&mut self) {
-        if self.state.load(Relaxed) & WaitQueue::ADDR_MASK == 0 {
+        if self.state.load(Relaxed).addr() & WaitQueue::ADDR_MASK == 0 {
             return;
         }
         self.seal();
@@ -584,7 +587,7 @@ impl Drop for Gate {
 
 impl SyncPrimitive for Gate {
     #[inline]
-    fn state(&self) -> &AtomicUsize {
+    fn state(&self) -> &AtomicPtr<()> {
         &self.state
     }
 

@@ -7,7 +7,7 @@ use std::hint::spin_loop;
 use std::marker::PhantomPinned;
 use std::mem::align_of;
 use std::pin::Pin;
-use std::ptr::{from_ref, null, null_mut, with_exposed_provenance};
+use std::ptr::{from_ref, null, null_mut};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::{AtomicPtr, AtomicU16};
@@ -71,7 +71,7 @@ pub(crate) struct Entry {
     /// Context cleanup function when a [`WaitQueue`] is cancelled.
     drop_callback: fn(&Self),
     /// Address of the corresponding synchronization primitive.
-    addr: usize,
+    addr: AtomicPtr<()>,
     /// Offset of the entry within the wait queue.
     offset: u16,
 }
@@ -148,7 +148,9 @@ impl WaitQueue {
                 (*entry_ptr).prev_entry_ptr.store(null_mut(), Relaxed);
                 (*entry_ptr).opcode = opcode;
                 (*entry_ptr).monitor = monitor;
-                (*entry_ptr).addr = sync_primitive.addr();
+                (*entry_ptr)
+                    .addr
+                    .store(from_ref(sync_primitive).cast::<()>().cast_mut(), Release);
             } else {
                 let entry = Entry {
                     next_entry_anchor_ptr: AtomicPtr::new(null_mut()),
@@ -158,11 +160,9 @@ impl WaitQueue {
                     pollable: std::sync::atomic::AtomicBool::new(false),
                     monitor,
                     drop_callback: S::drop_wait_queue_entry,
-                    addr: sync_primitive.addr(),
-                    offset: u16::try_from(
-                        entry_ptr.expose_provenance() - self.raw_data.get().expose_provenance(),
-                    )
-                    .unwrap_or(0),
+                    addr: AtomicPtr::new(from_ref(sync_primitive).cast::<()>().cast_mut()),
+                    offset: u16::try_from(entry_ptr.addr() - self.raw_data.get().addr())
+                        .unwrap_or(0),
                 };
                 entry_ptr.write(entry);
             }
@@ -228,12 +228,8 @@ impl WaitQueue {
 
     /// Converts a synchronization primitive state into an anchor pointer.
     #[inline]
-    pub(crate) fn to_anchor_ptr(state: usize) -> *const u64 {
-        let anchor_addr = state & Self::ADDR_MASK;
-        if anchor_addr == 0 {
-            return null();
-        }
-        with_exposed_provenance::<u64>(anchor_addr)
+    pub(crate) fn to_anchor_ptr(state: *mut ()) -> *const u64 {
+        state.map_addr(|addr| addr & Self::ADDR_MASK).cast::<u64>()
     }
 
     /// Returns the anchor pointer that is used to locate the wait queue entry.
@@ -368,17 +364,10 @@ impl Entry {
         self.opcode
     }
 
-    /// Converts a reference to `Self` to a raw pointer.
-    #[inline]
-    pub(crate) const fn ref_to_ptr(this: &Self) -> *const Self {
-        let wait_queue_ptr: *const Self = from_ref(this);
-        wait_queue_ptr
-    }
-
     /// Returns the corresponding synchronization primitive reference.
     #[inline]
     pub(crate) fn sync_primitive_ref<S: SyncPrimitive>(&self) -> &S {
-        unsafe { &*with_exposed_provenance::<S>(self.addr) }
+        unsafe { self.addr.load(Acquire).cast::<S>().as_ref().unwrap() }
     }
 
     /// Sets a pointer to the previous entry on each entry by forward-iterating over entries.
@@ -403,7 +392,7 @@ impl Entry {
     /// Forward-iterates over entries, calling the supplied closure for each entry.
     ///
     /// Stops iteration if the closure returns `true`.
-    pub(crate) fn iter_forward<F: FnMut(&Self, Option<&Self>) -> bool>(
+    pub(crate) fn iter_forward<F: FnMut(*const Self, *const Self) -> bool>(
         tail_entry_ptr: *const Self,
         set_prev: bool,
         mut f: F,
@@ -419,7 +408,7 @@ impl Entry {
                 }
 
                 // The result is set here, so the scope should be protected.
-                if f(&*entry_ptr, next_entry_ptr.as_ref()) {
+                if f(entry_ptr, next_entry_ptr) {
                     return;
                 }
                 next_entry_ptr
@@ -430,7 +419,7 @@ impl Entry {
     /// Backward-iterates over entries, calling the supplied closure for each entry.
     ///
     /// Stops iteration if the closure returns `true`.
-    pub(crate) fn iter_backward<F: FnMut(&Self, Option<&Self>) -> bool>(
+    pub(crate) fn iter_backward<F: FnMut(*const Self, *const Self) -> bool>(
         head_entry_ptr: *const Self,
         mut f: F,
     ) {
@@ -438,7 +427,7 @@ impl Entry {
         while !entry_ptr.is_null() {
             entry_ptr = unsafe {
                 let prev_entry_ptr = (*entry_ptr).prev_entry_ptr();
-                if f(&*entry_ptr, prev_entry_ptr.as_ref()) {
+                if f(entry_ptr, prev_entry_ptr) {
                     return;
                 }
                 prev_entry_ptr
@@ -447,49 +436,49 @@ impl Entry {
     }
 
     /// Sets the result to the entry.
-    pub(crate) fn set_result(&self, result: u8) {
-        self.pollable.store(true, Release);
-        let mut state = self.state.load(Acquire);
-        loop {
-            debug_assert_eq!(state & Self::RESULT_SET, 0);
-            debug_assert_eq!(state & Self::RESULT_FINALIZED, 0);
+    pub(crate) fn set_result(entry_ptr: *const Self, result: u8) {
+        unsafe {
+            (*entry_ptr).pollable.store(true, Release);
+            let mut state = (*entry_ptr).state.load(Acquire);
+            loop {
+                debug_assert_eq!(state & Self::RESULT_SET, 0);
+                debug_assert_eq!(state & Self::RESULT_FINALIZED, 0);
 
-            // Once the result is set, a waker cannot be set.
-            let next_state = (state | Self::RESULT_SET) | u16::from(result);
-            match self
-                .state
-                .compare_exchange_weak(state, next_state, AcqRel, Acquire)
-            {
-                Ok(_) => {
-                    state = next_state;
-                    break;
+                // Once the result is set, a waker cannot be set.
+                let next_state = (state | Self::RESULT_SET) | u16::from(result);
+                match (*entry_ptr)
+                    .state
+                    .compare_exchange_weak(state, next_state, AcqRel, Acquire)
+                {
+                    Ok(_) => {
+                        state = next_state;
+                        break;
+                    }
+                    Err(new_state) => state = new_state,
                 }
-                Err(new_state) => state = new_state,
             }
-        }
 
-        if state & Self::WAKER_SET == Self::WAKER_SET {
-            // A waker had been set before the result was set.
-            unsafe {
-                match &self.monitor {
+            if state & Self::WAKER_SET == Self::WAKER_SET {
+                // A waker had been set before the result was set.
+                match &(*entry_ptr).monitor {
                     Monitor::Async(waker) => {
                         if let Some(waker) = (*waker.get()).take() {
-                            self.state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
+                            (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
                             waker.wake();
                             return;
                         }
                     }
                     Monitor::Sync(thread) => {
                         if let Some(thread) = (*thread.get()).take() {
-                            self.state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
+                            (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
                             thread.unpark();
                             return;
                         }
                     }
                 }
             }
+            (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
         }
-        self.state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
     }
 
     /// Polls the result, synchronously.
@@ -639,7 +628,7 @@ impl Entry {
     /// way that other threads are not allowed to access the memory.
     #[inline]
     fn prepare_drop(entry_ptr: *mut Self) {
-        let this = unsafe { &mut *entry_ptr };
+        let this = unsafe { &*entry_ptr };
         // The wait queue entry is pollable and the result is not consumed.
         //
         // The wait queue entry owner may acquire the resource or has already acquired it without
