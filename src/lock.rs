@@ -516,7 +516,7 @@ impl Lock {
             let (result, state) = match mode {
                 Mode::Exclusive => self.try_lock_internal_spin(),
                 Mode::Shared => self.try_share_internal_spin(),
-                Mode::WaitExclusive | Mode::WaitShared => self.try_wait_internal(mode),
+                Mode::WaitExclusive | Mode::WaitShared => self.try_wait_internal_spin(mode),
             };
             if result == Self::ACQUIRED || result == Self::POISONED {
                 Entry::set_result(pager.wait_queue().entry_ptr(), result);
@@ -525,7 +525,6 @@ impl Lock {
             if self.try_push_wait_queue_entry(pager.wait_queue(), state) {
                 break;
             }
-            spin_loop();
         }
         true
     }
@@ -768,16 +767,29 @@ impl Lock {
         }
     }
 
-    /// Tries to wait for a lock to be in a desired state.
+    /// Tries to wait for a lock to be in a desired state with spin-backoff.
     #[inline]
-    fn try_wait_internal(&self, mode: Mode) -> (u8, *mut ()) {
-        let state = self.state.load(Acquire);
-        if (mode == Mode::WaitExclusive && state.addr() == 0)
-            || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
+    fn try_wait_internal_spin(&self, mode: Mode) -> (u8, *mut ()) {
+        let mut state = self.state.load(Acquire);
+        if (mode == Mode::WaitExclusive && (state.addr() & WaitQueue::DATA_MASK) == 0)
+            || (mode == Mode::WaitShared
+                && (state.addr() & WaitQueue::DATA_MASK) < Self::MAX_SHARED_OWNERS)
         {
             return (Self::ACQUIRED, state);
         } else if state.addr() == Self::POISONED_STATE {
             return (Self::POISONED, state);
+        }
+        for _ in 0..WaitQueue::SPIN_COUNT {
+            state = self.state.load(Acquire);
+            if (mode == Mode::WaitExclusive && (state.addr() & WaitQueue::DATA_MASK) == 0)
+                || (mode == Mode::WaitShared
+                    && (state.addr() & WaitQueue::DATA_MASK) < Self::MAX_SHARED_OWNERS)
+            {
+                return (Self::ACQUIRED, state);
+            } else if state.addr() == Self::POISONED_STATE {
+                return (Self::POISONED, state);
+            }
+            spin_loop();
         }
         (Self::NOT_ACQUIRED, state)
     }
