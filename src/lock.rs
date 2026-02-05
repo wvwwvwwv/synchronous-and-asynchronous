@@ -503,41 +503,25 @@ impl Lock {
         if pager.is_registered() {
             return false;
         }
+
         let opcode = match mode {
             Mode::Exclusive => Opcode::Exclusive,
             Mode::Shared => Opcode::Shared,
             Mode::WaitExclusive => Opcode::Wait(u8::try_from(WaitQueue::DATA_MASK).unwrap_or(0)),
             Mode::WaitShared => Opcode::Wait(1),
         };
-
         pager.wait_queue().construct(self, opcode, is_sync);
 
         loop {
             let (result, state) = match mode {
                 Mode::Exclusive => self.try_lock_internal_spin(),
                 Mode::Shared => self.try_share_internal_spin(),
-                Mode::WaitExclusive | Mode::WaitShared => {
-                    let state = self.state.load(Acquire);
-                    let result = if state.addr() == usize::from(Self::POISONED) {
-                        Self::POISONED
-                    } else if (mode == Mode::WaitExclusive
-                        && (state.addr() & WaitQueue::DATA_MASK) == 0)
-                        || (mode == Mode::WaitShared
-                            && (state.addr() & WaitQueue::DATA_MASK) < Self::MAX_SHARED_OWNERS)
-                    {
-                        // If an available lock is available, return immediately.
-                        Self::ACQUIRED
-                    } else {
-                        Self::NOT_ACQUIRED
-                    };
-                    (result, state)
-                }
+                Mode::WaitExclusive | Mode::WaitShared => self.try_wait_internal_spin(mode),
             };
             if result == Self::ACQUIRED || result == Self::POISONED {
                 Entry::set_result(pager.wait_queue().entry_ptr(), result);
                 break;
             }
-
             if self.try_push_wait_queue_entry(pager.wait_queue(), state) {
                 break;
             }
@@ -781,6 +765,31 @@ impl Lock {
                 Err(new_state) => state = new_state,
             }
         }
+    }
+
+    /// Tries to wait for a lock to be in a desired state with spin-backoff.
+    #[inline]
+    fn try_wait_internal_spin(&self, mode: Mode) -> (u8, *mut ()) {
+        let mut state = self.state.load(Acquire);
+        if (mode == Mode::WaitExclusive && state.addr() == 0)
+            || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
+        {
+            return (Self::ACQUIRED, state);
+        } else if state.addr() == Self::POISONED_STATE {
+            return (Self::POISONED, state);
+        }
+        for _ in 0..WaitQueue::SPIN_COUNT {
+            state = self.state.load(Acquire);
+            if (mode == Mode::WaitExclusive && state.addr() == 0)
+                || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
+            {
+                return (Self::ACQUIRED, state);
+            } else if state.addr() == Self::POISONED_STATE {
+                return (Self::POISONED, state);
+            }
+            spin_loop();
+        }
+        (Self::NOT_ACQUIRED, state)
     }
 
     /// Poisons the lock.

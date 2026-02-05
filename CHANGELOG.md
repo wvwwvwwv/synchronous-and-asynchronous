@@ -1,5 +1,9 @@
 # Changelog
 
+5.4.7
+
+* Optimize `Pager`.
+
 5.4.6
 
 * Add support for `MIRIFLAGS="-Zmiri-strict-provenance"`.
