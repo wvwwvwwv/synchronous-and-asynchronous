@@ -274,8 +274,15 @@ impl Drop for WaitQueue {
             return;
         }
 
-        Entry::prepare_drop(entry_ptr);
         unsafe {
+            // The wait queue entry is pollable and the result is not consumed.
+            //
+            // The wait queue entry owner may acquire the resource or has already acquired it without
+            // knowing it, therefore the resource needs to be released.
+            if (*entry_ptr).pollable.load(Acquire) {
+                ((*entry_ptr).drop_callback)(entry_ptr);
+                (*entry_ptr).pollable.store(false, Release);
+            }
             entry_ptr.drop_in_place();
         }
     }
@@ -284,8 +291,9 @@ impl Drop for WaitQueue {
 impl Future for Pin<&'_ WaitQueue> {
     type Output = u8;
 
-    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // Note that asynchronous methods are deliberately not inlined as inlining has a negative
+        // effect on performance.
         Entry::entry_ref(self.entry_ptr()).poll_result_async(cx)
     }
 }
@@ -307,6 +315,7 @@ impl Entry {
     const RESULT_FINALIZED: u16 = 1_u16 << (u8::BITS + 2);
 
     /// Returns a reference to the [`Entry`].
+    #[inline]
     pub(crate) fn entry_ref<'e>(entry_ptr: *const Entry) -> &'e Entry {
         unsafe { &(*entry_ptr) }
     }
@@ -322,6 +331,7 @@ impl Entry {
     /// Gets a pointer to the next entry anchor.
     ///
     /// The next entry is the one that was pushed right before this entry.
+    #[inline]
     pub(crate) fn next_entry_anchor_ptr(&self) -> *const u64 {
         self.next_entry_anchor_ptr.load(Acquire)
     }
@@ -365,6 +375,7 @@ impl Entry {
     }
 
     /// Returns the operation code.
+    #[inline]
     pub(crate) const fn opcode(&self) -> Opcode {
         self.opcode
     }
@@ -440,6 +451,7 @@ impl Entry {
     }
 
     /// Sets the result to the entry.
+    #[inline]
     pub(crate) fn set_result(entry_ptr: *const Self, result: u8) {
         unsafe {
             (*entry_ptr).pollable.store(true, Release);
@@ -449,15 +461,13 @@ impl Entry {
                 debug_assert_eq!(state & Self::RESULT_FINALIZED, 0);
 
                 // Once the result is set, a waker cannot be set.
-                let next_state = (state | Self::RESULT_SET) | u16::from(result);
-                match (*entry_ptr)
-                    .state
-                    .compare_exchange_weak(state, next_state, AcqRel, Acquire)
-                {
-                    Ok(_) => {
-                        state = next_state;
-                        break;
-                    }
+                match (*entry_ptr).state.compare_exchange_weak(
+                    state,
+                    (state | Self::RESULT_SET) | u16::from(result),
+                    AcqRel,
+                    Acquire,
+                ) {
+                    Ok(_) => break,
                     Err(new_state) => state = new_state,
                 }
             }
@@ -469,19 +479,18 @@ impl Entry {
                         if let Some(waker) = (*waker.get()).take() {
                             (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
                             waker.wake();
-                            return;
                         }
                     }
                     Monitor::Sync(thread) => {
                         if let Some(thread) = (*thread.get()).take() {
                             (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
                             thread.unpark();
-                            return;
                         }
                     }
                 }
+            } else {
+                (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
             }
-            (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
         }
     }
 
@@ -499,41 +508,30 @@ impl Entry {
                 spin_loop();
             }
 
-            let mut this_thread = None;
             let state = self.state.load(Acquire);
             if state & Self::RESULT_SET == Self::RESULT_SET {
                 // No need to install the thread.
-                if let Some(result) = self.try_consume_result() {
-                    return result;
-                }
-            } else if state & Self::WAKER_SET == Self::WAKER_SET {
-                // Replace the thread by clearing the flag first.
-                if self
-                    .state
-                    .compare_exchange_weak(state, state & !Self::WAKER_SET, AcqRel, Acquire)
-                    .is_ok()
-                {
-                    this_thread.replace(current());
-                }
-            } else {
-                this_thread.replace(current());
+                continue;
             }
 
-            if let Some(this_thread) = this_thread {
-                unsafe {
-                    (*thread.get()).replace(this_thread);
-                }
-                if self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET
-                    == Self::RESULT_SET
-                {
-                    // The result has been set, so the thread may not be signaled.
-                    spin_loop();
-                } else {
-                    park();
-                }
-            } else {
-                // The result has been set or the waker flag could not be cleared.
-                spin_loop();
+            // Replace the thread by firstly clearing the flag.
+            if state & Self::WAKER_SET == Self::WAKER_SET
+                && self
+                    .state
+                    .compare_exchange_weak(state, state & !Self::WAKER_SET, AcqRel, Acquire)
+                    .is_err()
+            {
+                continue;
+            }
+
+            unsafe {
+                (*thread.get()).replace(current());
+            }
+            if (self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET)
+                != Self::RESULT_SET
+            {
+                // If a result has been set, so the thread may not be signaled.
+                park();
             }
         }
     }
@@ -589,59 +587,36 @@ impl Entry {
             spin_loop();
         }
 
-        let mut this_waker = None;
         let state = self.state.load(Acquire);
         if state & Self::RESULT_SET == Self::RESULT_SET {
             // No need to install the waker.
             if let Some(result) = self.try_consume_result() {
                 return Poll::Ready(result);
             }
-        } else if state & Self::WAKER_SET == Self::WAKER_SET {
-            // Replace the waker by clearing the flag first.
-            if self
-                .state
-                .compare_exchange_weak(state, state & !Self::WAKER_SET, AcqRel, Acquire)
-                .is_ok()
-            {
-                this_waker.replace(cx.waker().clone());
-            }
-        } else {
-            this_waker.replace(cx.waker().clone());
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
         }
 
-        if let Some(this_waker) = this_waker {
-            unsafe {
-                (*waker.get()).replace(this_waker);
-            }
-            if self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET == Self::RESULT_SET
-            {
-                // The result has been set, so the waker will not be notified.
-                cx.waker().wake_by_ref();
-            }
-        } else {
-            // The waker is not set, so we need to wake the task.
+        // Replace the waker by clearing the flag first.
+        if (state & Self::WAKER_SET) == Self::WAKER_SET
+            && self
+                .state
+                .compare_exchange_weak(state, state & !Self::WAKER_SET, AcqRel, Acquire)
+                .is_err()
+        {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+
+        unsafe {
+            (*waker.get()).replace(cx.waker().clone());
+        }
+        if self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET == Self::RESULT_SET {
+            // The result has been set, so the waker will not be notified.
             cx.waker().wake_by_ref();
         }
 
         Poll::Pending
-    }
-
-    /// Prepares for dropping `self`.
-    ///
-    /// The method cannot be implemented in `drop` because `Miri` treats the drop method in a
-    /// way that other threads are not allowed to access the memory.
-    #[inline]
-    fn prepare_drop(entry_ptr: *mut Self) {
-        // The wait queue entry is pollable and the result is not consumed.
-        //
-        // The wait queue entry owner may acquire the resource or has already acquired it without
-        // knowing it, therefore the resource needs to be released.
-        unsafe {
-            if (*entry_ptr).pollable.load(Acquire) {
-                ((*entry_ptr).drop_callback)(entry_ptr);
-                (*entry_ptr).pollable.store(false, Release);
-            }
-        }
     }
 }
 

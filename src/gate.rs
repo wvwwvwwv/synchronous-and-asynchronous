@@ -298,6 +298,9 @@ impl Gate {
 
     /// Enters the [`Gate`] asynchronously.
     ///
+    /// This method does not return until [`Gate::open`], [`Gate::permit`], [`Gate::reject`], or
+    /// [`Gate::seal`] is invoked afterwards by other tasks, or the current task is cancelled.
+    ///
     /// Returns the current state of the [`Gate`].
     ///
     /// # Errors
@@ -331,6 +334,9 @@ impl Gate {
     }
 
     /// Enters the [`Gate`] synchronously.
+    ///
+    /// This method does not return until [`Gate::open`], [`Gate::permit`], [`Gate::reject`], or
+    /// [`Gate::seal`] is invoked afterwards by other tasks.
     ///
     /// Returns the current state of the [`Gate`].
     ///
