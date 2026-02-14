@@ -771,9 +771,10 @@ impl Lock {
     #[inline]
     fn try_wait_internal_spin(&self, mode: Mode) -> (u8, *mut ()) {
         let mut state = self.state.load(Acquire);
-        if (mode == Mode::WaitExclusive && (state.addr() & WaitQueue::DATA_MASK) == 0)
-            || (mode == Mode::WaitShared
-                && (state.addr() & WaitQueue::DATA_MASK) < Self::MAX_SHARED_OWNERS)
+
+        // Return if the lock state is bound to change, or this thread can acquire the lock.
+        if ((state.addr() & WaitQueue::DATA_MASK) == 0)
+            || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
         {
             return (Self::ACQUIRED, state);
         } else if state.addr() == Self::POISONED_STATE {
@@ -781,9 +782,8 @@ impl Lock {
         }
         for _ in 0..WaitQueue::SPIN_COUNT {
             state = self.state.load(Acquire);
-            if (mode == Mode::WaitExclusive && (state.addr() & WaitQueue::DATA_MASK) == 0)
-                || (mode == Mode::WaitShared
-                    && (state.addr() & WaitQueue::DATA_MASK) < Self::MAX_SHARED_OWNERS)
+            if ((state.addr() & WaitQueue::DATA_MASK) == 0)
+                || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
             {
                 return (Self::ACQUIRED, state);
             } else if state.addr() == Self::POISONED_STATE {
