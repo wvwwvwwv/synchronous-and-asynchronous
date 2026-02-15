@@ -29,7 +29,7 @@ use crate::sync_primitive::SyncPrimitive;
 ///
 /// [`WaitQueue`] itself forms an intrusive linked list of entries where entries are pushed at the
 /// tail and popped from the head.
-#[derive(Debug, Default)]
+#[derive(Default)]
 #[repr(align(8))]
 pub(crate) struct WaitQueue {
     /// Wait queue entry raw data.
@@ -50,7 +50,6 @@ pub(crate) struct WaitQueue {
 }
 
 /// Wait queue entry.
-#[derive(Debug)]
 #[repr(align(8))]
 pub(crate) struct Entry {
     /// Points to the entry anchor that was pushed right before this entry.
@@ -77,7 +76,6 @@ pub(crate) struct Entry {
 }
 
 /// Monitors the result.
-#[derive(Debug)]
 enum Monitor {
     /// Monitors asynchronously.
     Async(UnsafeCell<Option<Waker>>),
@@ -96,7 +94,7 @@ impl WaitQueue {
     /// `spin_loop()` takes 5ns - 20ns depending on the CPU architecture; therefore, threads may
     /// spin for ~20us.
     #[cfg(not(feature = "loom"))]
-    pub(crate) const SPIN_COUNT: usize = 1024;
+    pub(crate) const SPIN_COUNT: usize = 2048;
     #[cfg(feature = "loom")]
     pub(crate) const SPIN_COUNT: usize = 1;
 
@@ -144,6 +142,7 @@ impl WaitQueue {
         };
         unsafe {
             if had_entry {
+                debug_assert_eq!((*entry_ptr).state.load(Relaxed), 0);
                 debug_assert!(!(*entry_ptr).pollable.load(Relaxed));
                 (*entry_ptr).prev_entry_ptr.store(null_mut(), Relaxed);
                 (*entry_ptr).opcode = opcode;
@@ -291,9 +290,8 @@ impl Drop for WaitQueue {
 impl Future for Pin<&'_ WaitQueue> {
     type Output = u8;
 
+    #[inline(never)] // The amount of code in the caller affects performance.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Note that asynchronous methods are deliberately not inlined as inlining has a negative
-        // effect on performance.
         Entry::entry_ref(self.entry_ptr()).poll_result_async(cx)
     }
 }
@@ -575,6 +573,7 @@ impl Entry {
     }
 
     /// Polls the result, asynchronously.
+    #[inline]
     fn poll_result_async(&self, cx: &mut Context<'_>) -> Poll<u8> {
         let Monitor::Async(waker) = &self.monitor else {
             return Poll::Ready(Self::ERROR_WRONG_MODE);
@@ -611,7 +610,7 @@ impl Entry {
         unsafe {
             (*waker.get()).replace(cx.waker().clone());
         }
-        if self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET == Self::RESULT_SET {
+        if (self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET) == Self::RESULT_SET {
             // The result has been set, so the waker will not be notified.
             cx.waker().wake_by_ref();
         }
