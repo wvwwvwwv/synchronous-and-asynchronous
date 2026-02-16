@@ -8,6 +8,7 @@ use std::ptr::{null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release};
+use std::time::Instant;
 
 #[cfg(feature = "loom")]
 use loom::hint::spin_loop;
@@ -691,15 +692,19 @@ impl Lock {
         ) else {
             return (Self::ACQUIRED, null_mut());
         };
-        let mut result = Self::NOT_ACQUIRED;
-        for _ in 0..WaitQueue::SPIN_COUNT {
+        let mut result;
+        let spin_start = Instant::now();
+        loop {
             (result, state) = self.try_lock_internal(state);
             if result != Self::NOT_ACQUIRED {
                 return (result, state);
             }
-            spin_loop();
+            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
+                spin_loop();
+            } else {
+                return (result, state);
+            }
         }
-        (result, state)
     }
 
     /// Tries to acquire an exclusive lock.
@@ -735,15 +740,19 @@ impl Lock {
         }) else {
             return (Self::ACQUIRED, null_mut());
         };
-        let mut result = Self::NOT_ACQUIRED;
-        for _ in 0..WaitQueue::SPIN_COUNT {
+        let mut result;
+        let spin_start = Instant::now();
+        loop {
             (result, state) = self.try_share_internal(state);
             if result != Self::NOT_ACQUIRED {
                 return (result, state);
             }
-            spin_loop();
+            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
+                spin_loop();
+            } else {
+                return (result, state);
+            }
         }
-        (result, state)
     }
 
     /// Tries to acquire a shared lock.
@@ -780,7 +789,8 @@ impl Lock {
         } else if state.addr() == Self::POISONED_STATE {
             return (Self::POISONED, state);
         }
-        for _ in 0..WaitQueue::SPIN_COUNT {
+        let spin_start = Instant::now();
+        loop {
             state = self.state.load(Acquire);
             if ((state.addr() & WaitQueue::DATA_MASK) == 0)
                 || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
@@ -789,9 +799,12 @@ impl Lock {
             } else if state.addr() == Self::POISONED_STATE {
                 return (Self::POISONED, state);
             }
-            spin_loop();
+            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
+                spin_loop();
+            } else {
+                return (Self::NOT_ACQUIRED, state);
+            }
         }
-        (Self::NOT_ACQUIRED, state)
     }
 
     /// Poisons the lock.

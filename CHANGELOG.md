@@ -1,5 +1,9 @@
 # Changelog
 
+5.5.0
+
+* Switch to a duration-based spin-backoff implementation.
+
 5.4.10
 
 * Micro adjustment on lock waiting conditions.

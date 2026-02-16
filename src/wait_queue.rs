@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU16};
 use std::task::{Context, Poll, Waker};
 #[cfg(not(feature = "loom"))]
 use std::thread::{Thread, current, park, yield_now};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "loom")]
 use loom::hint::spin_loop;
@@ -89,14 +90,14 @@ const _ENTRY_ALIGN_ASSERT: () = assert!(align_of::<Entry>() == 8);
 const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_ALIGNMENT / 2);
 
 impl WaitQueue {
-    /// Maximum spin count before waiting.
+    /// Maximum spin duration before waiting.
     ///
-    /// `spin_loop()` takes 5ns - 20ns depending on the CPU architecture; therefore, threads may
-    /// spin for ~20us.
+    /// `spin_loop()` takes 5ns - 20ns depending on the CPU architecture that makes the number of
+    /// retries in a spin loop `~1K`.
     #[cfg(not(feature = "loom"))]
-    pub(crate) const SPIN_COUNT: usize = 2048;
+    pub(crate) const SPIN_DURATION: Duration = Duration::from_micros(16);
     #[cfg(feature = "loom")]
-    pub(crate) const SPIN_COUNT: usize = 1;
+    pub(crate) const SPIN_DURATION: Duration = Duration::ZERO;
 
     /// Virtual alignment of the wait queue.
     #[cfg(not(feature = "loom"))]
@@ -499,11 +500,16 @@ impl Entry {
         };
 
         loop {
-            for _ in 0..WaitQueue::SPIN_COUNT {
+            let spin_start = Instant::now();
+            loop {
                 if let Some(result) = self.try_consume_result() {
                     return result;
                 }
-                spin_loop();
+                if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
+                    spin_loop();
+                } else {
+                    break;
+                }
             }
 
             let state = self.state.load(Acquire);
@@ -531,6 +537,7 @@ impl Entry {
                 // If a result has been set, so the thread may not be signaled.
                 park();
             }
+            spin_loop();
         }
     }
 
@@ -579,11 +586,16 @@ impl Entry {
             return Poll::Ready(Self::ERROR_WRONG_MODE);
         };
 
-        for _ in 0..WaitQueue::SPIN_COUNT {
+        let spin_start = Instant::now();
+        loop {
             if let Some(result) = self.try_consume_result() {
                 return Poll::Ready(result);
             }
-            spin_loop();
+            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
+                spin_loop();
+            } else {
+                break;
+            }
         }
 
         let state = self.state.load(Acquire);
