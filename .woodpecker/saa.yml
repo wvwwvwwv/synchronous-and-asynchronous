@@ -52,7 +52,6 @@ steps:
       event: [push, pull_request]
       matrix:
         RUST: stable
-        platform: linux/amd64
     image: rust
     environment:
       CARGO_TERM_COLOR: always
