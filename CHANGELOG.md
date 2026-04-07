@@ -1,6 +1,6 @@
 # Changelog
 
-5.6.0
+5.5.1
 
 * Better OOM handling.
 
