@@ -1,5 +1,9 @@
 # Changelog
 
+5.6.0
+
+* Better OOM handling.
+
 5.5.0
 
 * Switch to a duration-based spin-backoff implementation.

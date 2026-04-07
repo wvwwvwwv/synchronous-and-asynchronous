@@ -483,6 +483,10 @@ impl Entry {
                     Monitor::Sync(thread) => {
                         if let Some(thread) = (*thread.get()).take() {
                             (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
+
+                            // This uses a platform-dependent `Mutex` that is one level lower than
+                            // `std::sync::Mutex`, not containing any heap allocation code, so, this
+                            // should be infallible.
                             thread.unpark();
                         }
                     }
