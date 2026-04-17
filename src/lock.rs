@@ -813,7 +813,7 @@ impl Lock {
             if state.addr() == Self::POISONED_STATE
                 || state.addr() & WaitQueue::DATA_MASK != WaitQueue::DATA_MASK
             {
-                // Already poisoned or the lock is not held exclusively by the current thread.
+                // Already poisoned or the lock is not in the exclusive locked state.
                 return false;
             }
             if state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
@@ -830,9 +830,9 @@ impl Lock {
                 Relaxed,
             ) {
                 Ok(prev_state) => {
-                    // A possible data race where the lock is being poisoned before the one that
-                    // woke up the current lock owner has finished processing the wait queue is
-                    // prevented by the wait queue processing method itself; `model.rs` proves it.
+                    // A possible data race where the lock is poisoned while another task is still
+                    // processing the wait queue is prevented by the wait queue processing logic;
+                    // `model.rs` proves this.
                     debug_assert_eq!(prev_state.addr() & WaitQueue::LOCKED_FLAG, 0);
                     let anchor_ptr = WaitQueue::to_anchor_ptr(prev_state);
                     if !anchor_ptr.is_null() {

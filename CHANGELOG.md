@@ -1,5 +1,9 @@
 # Changelog
 
+5.5.2
+
+* Minor doc updates.
+
 5.5.1
 
 * Better OOM handling.

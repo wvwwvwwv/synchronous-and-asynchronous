@@ -212,7 +212,7 @@ impl Semaphore {
         self.acquire_many_async_with(1, begin_wait).await;
     }
 
-    /// Gets multiple permits from the semaphore synchronously with a wait callback.
+    /// Gets a permit from the semaphore synchronously with a wait callback.
     ///
     /// The callback is invoked when the task starts waiting for permits.
     ///

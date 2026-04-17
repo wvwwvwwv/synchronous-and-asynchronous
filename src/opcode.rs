@@ -5,20 +5,20 @@ use crate::wait_queue::WaitQueue;
 /// Operation types.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Opcode {
-    /// Acquires exclusive ownership.
+    /// Acquires exclusive access.
     Exclusive,
-    /// Acquires shared ownership.
+    /// Acquires shared access.
     Shared,
     /// Barrier operation where the boolean flag indicates whether the operation is wait-only.
     Barrier(bool),
-    /// Acquires semaphores.
+    /// Acquires a specified number of semaphore permits.
     Semaphore(u8),
     /// Waits until the desired resources are available.
     Wait(u8),
 }
 
 impl Opcode {
-    /// Checks if the resource expressed in `self` can be released from `state`.
+    /// Checks if the resources represented by `self` can be released.
     #[inline]
     pub(crate) const fn can_release(self, state: usize) -> bool {
         match self {
@@ -60,7 +60,7 @@ impl Opcode {
         }
     }
 
-    /// Converts the operation mode into a `usize` value representing the resource held by the
+    /// Converts the operation mode into a `usize` value representing the resources held by the
     /// corresponding synchronization primitive.
     #[inline]
     pub(crate) const fn acquired_count(self) -> usize {

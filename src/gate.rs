@@ -299,7 +299,7 @@ impl Gate {
     /// Enters the [`Gate`] asynchronously.
     ///
     /// This method does not return until [`Gate::open`], [`Gate::permit`], [`Gate::reject`], or
-    /// [`Gate::seal`] is invoked afterwards by other tasks, or the current task is cancelled.
+    /// [`Gate::seal`] is invoked by other tasks, or the current task is cancelled.
     ///
     /// Returns the current state of the [`Gate`].
     ///
@@ -336,7 +336,7 @@ impl Gate {
     /// Enters the [`Gate`] synchronously.
     ///
     /// This method does not return until [`Gate::open`], [`Gate::permit`], [`Gate::reject`], or
-    /// [`Gate::seal`] is invoked afterwards by other tasks.
+    /// [`Gate::seal`] is invoked by other tasks.
     ///
     /// Returns the current state of the [`Gate`].
     ///
@@ -545,7 +545,7 @@ impl Gate {
         }
     }
 
-    /// Pushes the wait queue entry.
+    /// Pushes a wait queue entry.
     #[inline]
     fn push_wait_queue_entry<F: FnOnce()>(&self, pager: &mut Pin<&mut Pager<Self>>, begin_wait: F) {
         loop {
