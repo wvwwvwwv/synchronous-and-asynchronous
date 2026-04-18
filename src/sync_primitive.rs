@@ -27,7 +27,7 @@ pub(crate) trait SyncPrimitive: Sized {
     /// Called when an enqueued wait queue entry is being dropped without acknowledging the result.
     fn drop_wait_queue_entry(entry_ptr: *const Entry);
 
-    /// Tries to push a wait queue entry into the wait queue.
+    /// Attempts to push a wait queue entry into the wait queue.
     #[must_use]
     fn try_push_wait_queue_entry(&self, wait_queue: Pin<&WaitQueue>, state: *mut ()) -> bool {
         let anchor_ptr = wait_queue.anchor_ptr().0;
@@ -54,7 +54,11 @@ pub(crate) trait SyncPrimitive: Sized {
         }
     }
 
-    /// Waits for the desired resource synchronously.
+    /// Attempts to push a wait queue entry and waits for the desired resource synchronously.
+    ///
+    /// If the push succeeds, `begin_wait` is executed and the result is returned as `Ok`.
+    /// Otherwise, `begin_wait` is returned in the `Err` variant for the caller to decide
+    /// whether to execute it.
     fn wait_resources_sync<F: FnOnce()>(
         &self,
         state: *mut (),
@@ -75,7 +79,7 @@ pub(crate) trait SyncPrimitive: Sized {
         }
     }
 
-    /// Releases the resource represented by the supplied operation mode.
+    /// Releases the resource represented by the given opcode.
     ///
     /// Returns `false` if the resource cannot be released.
     fn release_loop(&self, mut state: *mut (), opcode: Opcode) -> bool {
@@ -290,8 +294,7 @@ pub(crate) trait SyncPrimitive: Sized {
         }
     }
 
-    /// Removes a [`WaitQueue`] entry that was pushed into the wait queue but has not been
-    /// processed.
+    /// Removes an unprocessed [`WaitQueue`] entry from the wait queue.
     fn force_remove_wait_queue_entry(entry_ptr: *const Entry) {
         let this_ref: &Self = Entry::entry_ref(entry_ptr).sync_primitive_ref();
 

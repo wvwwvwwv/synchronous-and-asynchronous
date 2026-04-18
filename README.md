@@ -15,7 +15,7 @@ Word-sized low-level synchronization primitives providing both asynchronous and 
 
 ## Lock
 
-`saa::Lock` is a low-level shared-exclusive lock providing both asynchronous and synchronous interfaces. Synchronous locking methods such as `lock_sync` and `share_sync` can be used alongside their asynchronous counterparts `lock_async` and `share_async` simultaneously. `saa::Lock` implements an allocation-free fair wait queue shared between both synchronous and asynchronous methods.
+`saa::Lock` is a low-level shared-exclusive lock providing both asynchronous and synchronous interfaces. Synchronous locking methods such as `lock_sync` and `share_sync` can be used simultaneously with their asynchronous counterparts `lock_async` and `share_async`. `saa::Lock` implements an allocation-free fair wait queue shared between both synchronous and asynchronous methods.
 
 ```rust
 use saa::Lock;
@@ -93,7 +93,7 @@ fn example() {
 
 ## Barrier
 
-`saa::Barrier` is a synchronization primitive to enable a number of tasks to start execution at the same time.
+`saa::Barrier` is a synchronization primitive that enables multiple tasks to start execution at the same time.
 
 ```rust
 use std::sync::Arc;
@@ -124,7 +124,7 @@ for thread in threads {
 
 ## Semaphore
 
-`saa::Semaphore` is a synchronization primitive that allows a fixed number of threads to access a resource concurrently.
+`saa::Semaphore` is a synchronization primitive that allows a fixed number of tasks or threads to concurrently access a resource.
 
 ```rust
 use saa::Semaphore;
@@ -185,7 +185,7 @@ for thread in threads {
 
 ## Pager
 
-`saa::Pager` enables remotely waiting for a resource to become available.
+`saa::Pager` enables waiting for a resource to become available from anywhere in the program.
 
 ```rust
 use std::pin::pin;
@@ -210,6 +210,6 @@ Using synchronous methods in an asynchronous context may lead to deadlocks. Cons
 * ThreadId(0): `task-0: share-waiting / pending` || `task-1: "synchronous"-lock-waiting`.
 * ThreadId(1): `task-2: release-lock / ready: wake-up task-0` -> `task-2: lock-waiting / pending`.
 
-In this example, `task-0` has logically acquired a shared lock transferred from `task-2`; however, it may remain in the task queue indefinitely depending on the task scheduling policy.
+In this example, `task-0` has logically acquired a shared lock after `task-2` releases it; however, it may remain in the task queue indefinitely depending on the task scheduling policy.
 
 ## [Changelog](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/src/branch/main/CHANGELOG.md)

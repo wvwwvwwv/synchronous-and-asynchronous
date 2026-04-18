@@ -39,7 +39,7 @@ pub(crate) struct WaitQueue {
     /// memory address. The anchor contains an offset value that enables other threads to locate
     /// the [`WaitQueue`] and its [`Entry`].
     ///
-    /// An [`Entry`] is instantiated either the first or second half of the raw data area, and
+    /// An [`Entry`] is instantiated in either the first or second half of the raw data area, and
     /// which one of the two is determined by the offset value in the anchor: one that does not
     /// overlap with the anchor.
     #[cfg(not(feature = "loom"))]
@@ -53,9 +53,9 @@ pub(crate) struct WaitQueue {
 /// Wait queue entry.
 #[repr(align(8))]
 pub(crate) struct Entry {
-    /// Points to the entry anchor that was pushed right before this entry.
+    /// Points to the entry anchor that precedes this entry.
     next_entry_anchor_ptr: AtomicPtr<u64>,
-    /// Points to the entry that was pushed right after this entry.
+    /// Points to the entry that follows this entry.
     prev_entry_ptr: AtomicPtr<Self>,
     /// Operation type.
     opcode: Opcode,
@@ -63,12 +63,12 @@ pub(crate) struct Entry {
     state: AtomicU16,
     /// Indicates that the wait queue entry can be polled.
     ///
-    /// If the flag is set, the `drop` method will automatically release unknowingly acquired
+    /// If the flag is set, the `drop` method will automatically release unintentionally acquired
     /// resources.
     pollable: std::sync::atomic::AtomicBool, // `Loom` is too slow when it is added to modeling.
     /// Monitors the result.
     monitor: Monitor,
-    /// Context cleanup function when a [`WaitQueue`] is cancelled.
+    /// Context cleanup function when the [`WaitQueue`] is dropped.
     drop_callback: fn(*const Self),
     /// Address of the corresponding synchronization primitive.
     addr: AtomicPtr<()>,
@@ -92,7 +92,7 @@ const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_
 impl WaitQueue {
     /// Maximum spin duration before waiting.
     ///
-    /// `spin_loop()` takes 5ns - 20ns depending on the CPU architecture that makes the number of
+    /// `spin_loop()` takes 5ns - 20ns depending on the CPU architecture, making the number of
     /// retries in a spin loop `~1K`.
     #[cfg(not(feature = "loom"))]
     pub(crate) const SPIN_DURATION: Duration = Duration::from_micros(16);
@@ -111,7 +111,7 @@ impl WaitQueue {
     #[cfg(feature = "loom")]
     pub(crate) const LOCKED_FLAG: usize = 64;
 
-    /// Mask to extract additional information tagged with the [`WaitQueue`] memory address.
+    /// Mask to extract additional information from the [`WaitQueue`] memory address.
     pub(crate) const DATA_MASK: usize = Self::LOCKED_FLAG - 1;
 
     /// Mask to extract the memory address part from a `usize` value.
@@ -301,7 +301,7 @@ unsafe impl Send for WaitQueue {}
 unsafe impl Sync for WaitQueue {}
 
 impl Entry {
-    /// A method is used in the wrong mode.
+    /// Returned when a method is called in the wrong mode.
     pub(crate) const ERROR_WRONG_MODE: u8 = u8::MAX;
 
     /// Indicates that a result is set.
@@ -319,7 +319,7 @@ impl Entry {
         unsafe { &(*entry_ptr) }
     }
 
-    /// Returns the anchor pointer derived from the entry pointer.
+    /// Returns a pointer to the [`WaitQueue`] derived from the entry pointer.
     #[inline]
     pub(crate) fn to_wait_queue_ptr(entry_ptr: *const Self) -> *const WaitQueue {
         entry_ptr
@@ -329,7 +329,7 @@ impl Entry {
 
     /// Gets a pointer to the next entry anchor.
     ///
-    /// The next entry is the one that was pushed right before this entry.
+    /// The next entry is the one that precedes this entry.
     #[inline]
     pub(crate) fn next_entry_anchor_ptr(&self) -> *const u64 {
         self.next_entry_anchor_ptr.load(Acquire)
@@ -337,7 +337,7 @@ impl Entry {
 
     /// Gets a pointer to the next entry.
     ///
-    /// The next entry is the one that was pushed right before this entry.
+    /// The next entry is the one that precedes this entry.
     #[inline]
     pub(crate) fn next_entry_ptr(&self) -> *const Self {
         let anchor_ptr = self.next_entry_anchor_ptr.load(Acquire);
@@ -349,7 +349,7 @@ impl Entry {
 
     /// Gets a pointer to the previous entry.
     ///
-    /// The previous entry is the one that was pushed right after this entry.
+    /// The previous entry is the one that follows this entry.
     #[inline]
     pub(crate) fn prev_entry_ptr(&self) -> *const Self {
         self.prev_entry_ptr.load(Acquire)
@@ -636,4 +636,5 @@ impl Entry {
 }
 
 unsafe impl Send for Monitor {}
+
 unsafe impl Sync for Monitor {}

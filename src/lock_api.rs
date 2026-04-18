@@ -1,4 +1,5 @@
-//! Implementations of locking traits from the [`lock_api`](https://crates.io/crates/lock_api) crate.
+//! Implementations of locking traits from the [`lock_api`](https://crates.io/crates/lock_api)
+//! crate.
 
 use super::Lock;
 

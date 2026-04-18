@@ -14,7 +14,7 @@
 
 5.4.10
 
-* Micro adjustment on lock waiting conditions.
+* Micro adjustment to lock waiting conditions.
 
 5.4.7 - 5.4.9
 
