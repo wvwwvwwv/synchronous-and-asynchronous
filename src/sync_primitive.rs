@@ -28,6 +28,8 @@ pub(crate) trait SyncPrimitive: Sized {
     fn drop_wait_queue_entry(entry_ptr: *const Entry);
 
     /// Attempts to push a wait queue entry into the wait queue.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     fn try_push_wait_queue_entry(&self, wait_queue: Pin<&WaitQueue>, state: *mut ()) -> bool {
         let anchor_ptr = wait_queue.anchor_ptr().0;
@@ -59,6 +61,8 @@ pub(crate) trait SyncPrimitive: Sized {
     /// If the push succeeds, `begin_wait` is executed and the result is returned as `Ok`.
     /// Otherwise, `begin_wait` is returned in the `Err` variant for the caller to decide
     /// whether to execute it.
+    #[cold]
+    #[inline(never)]
     fn wait_resources_sync<F: FnOnce()>(
         &self,
         state: *mut (),
@@ -82,6 +86,8 @@ pub(crate) trait SyncPrimitive: Sized {
     /// Releases the resource represented by the given opcode.
     ///
     /// Returns `false` if the resource cannot be released.
+    #[cold]
+    #[inline(never)]
     fn release_loop(&self, mut state: *mut (), opcode: Opcode) -> bool {
         while opcode.can_release(state.addr()) {
             if state.addr() & WaitQueue::ADDR_MASK == 0
