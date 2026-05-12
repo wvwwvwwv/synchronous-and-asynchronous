@@ -5,7 +5,7 @@ use std::thread;
 
 use saa::gate::{Error, State};
 use saa::lock::Mode;
-use saa::{Barrier, Gate, Lock, Pager, Semaphore};
+use saa::{Barrier, Gate, Lock, Pager, Semaphore, TryLockResult};
 
 #[test]
 fn lock() {
@@ -13,8 +13,8 @@ fn lock() {
 
     lock.lock_sync();
 
-    assert!(!lock.try_lock());
-    assert!(!lock.try_share());
+    assert_eq!(lock.try_lock(), TryLockResult::Failed);
+    assert_eq!(lock.try_share(), TryLockResult::Failed);
 
     assert!(!lock.release_share());
     assert!(lock.release_lock());

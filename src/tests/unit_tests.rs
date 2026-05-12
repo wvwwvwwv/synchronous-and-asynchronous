@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::{Relaxed, Release};
 use std::thread;
 use std::time::Duration;
 
-use crate::{Barrier, Gate, Lock, Pager, Semaphore, gate, lock};
+use crate::{Barrier, Gate, Lock, Pager, Semaphore, TryLockResult, gate, lock};
 
 #[test]
 fn future_size() {
@@ -516,7 +516,7 @@ async fn lock_pager() {
 fn lock_pager_wait() {
     let lock = Lock::default();
 
-    assert!(lock.try_lock());
+    assert_eq!(lock.try_lock(), TryLockResult::Acquired);
     let mut pinned_pager_1 = pin!(Pager::default());
     let mut pinned_pager_2 = pin!(Pager::default());
     let mut pinned_pager_3 = pin!(Pager::default());

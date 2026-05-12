@@ -1,5 +1,9 @@
 # Changelog
 
+5.6.0
+
+* API update: `Lock::try_*` methods now return `TryLockResult`.
+
 5.5.2
 
 * Minor doc updates.
