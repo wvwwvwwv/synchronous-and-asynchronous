@@ -2,7 +2,7 @@
 
 5.6.0
 
-* API update: `Lock::try_*` methods now return `TryLockResult`.
+* API update: `Lock::try_*` methods return `Result<(), TryLockError>`.
 
 5.5.2
 

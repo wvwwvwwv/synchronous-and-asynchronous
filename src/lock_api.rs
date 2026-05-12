@@ -1,7 +1,7 @@
 //! Implementations of locking traits from the [`lock_api`](https://crates.io/crates/lock_api)
 //! crate.
 
-use super::{Lock, TryLockResult};
+use super::Lock;
 
 /// A mutual exclusion primitive for protecting shared data of type `T`.
 ///
@@ -145,7 +145,7 @@ unsafe impl lock_api::RawMutex for Lock {
 
     #[inline]
     fn try_lock(&self) -> bool {
-        self.try_lock() == TryLockResult::Acquired
+        self.try_lock().is_ok()
     }
 
     #[inline]
@@ -173,7 +173,7 @@ unsafe impl lock_api::RawRwLock for Lock {
 
     #[inline]
     fn try_lock_shared(&self) -> bool {
-        self.try_share() == TryLockResult::Acquired
+        self.try_share().is_ok()
     }
 
     #[inline]
@@ -188,7 +188,7 @@ unsafe impl lock_api::RawRwLock for Lock {
 
     #[inline]
     fn try_lock_exclusive(&self) -> bool {
-        self.try_lock() == TryLockResult::Acquired
+        self.try_lock().is_ok()
     }
 
     #[inline]

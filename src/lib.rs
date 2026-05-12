@@ -8,7 +8,7 @@ pub mod gate;
 pub use gate::Gate;
 
 pub mod lock;
-pub use lock::{Lock, TryLockResult};
+pub use lock::{Lock, TryLockError};
 
 #[cfg(all(feature = "lock_api", not(feature = "loom")))]
 pub mod lock_api;

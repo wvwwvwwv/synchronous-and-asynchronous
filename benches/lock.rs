@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use criterion::async_executor::FuturesExecutor;
 use criterion::{Criterion, criterion_group, criterion_main};
-use saa::{Barrier, Lock, Pager, TryLockResult};
+use saa::{Barrier, Lock, Pager, TryLockError};
 
 fn exclusive_unlock_async(c: &mut Criterion) {
     async fn test() {
@@ -82,7 +82,7 @@ fn spin_try_lock(c: &mut Criterion) {
             lock.lock_sync();
             let now = Instant::now();
             for _ in 0..iters {
-                assert_eq!(lock.try_lock(), TryLockResult::Failed);
+                assert_eq!(lock.try_lock(), Err(TryLockError::WouldBlock));
                 spin_loop();
             }
             now.elapsed()

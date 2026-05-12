@@ -32,15 +32,13 @@ pub struct Lock {
     state: AtomicPtr<()>,
 }
 
-/// Result of [`try_lock`](Lock::try_lock) and [`try_share`](Lock::try_share) operations.
+/// An enumeration of possible errors which can occur while trying to acquire a lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TryLockResult {
-    /// The lock was successfully acquired.
-    Acquired,
-    /// The lock was poisoned.
+pub enum TryLockError {
+    /// The lock could not be acquired because it was poisoned.
     Poisoned,
-    /// The lock could not be acquired.
-    Failed,
+    /// The lock could not be acquired at this time because the operation would otherwise block.
+    WouldBlock,
 }
 
 /// Operation mode.
@@ -218,7 +216,7 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockResult};
+    /// use saa::{Lock, TryLockError};
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
     /// let lock = Lock::default();
@@ -226,7 +224,7 @@ impl Lock {
     /// lock.lock_sync();
     ///
     /// assert!(lock.is_locked(Relaxed));
-    /// assert_eq!(lock.try_share(), TryLockResult::Failed);
+    /// assert_eq!(lock.try_share(), Err(TryLockError::WouldBlock));
     /// ```
     #[inline]
     pub fn lock_sync(&self) -> bool {
@@ -283,7 +281,7 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockResult};
+    /// use saa::{Lock, TryLockError};
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
     /// let lock = Lock::default();
@@ -291,7 +289,7 @@ impl Lock {
     /// lock.lock_sync();
     ///
     /// assert!(lock.is_locked(Relaxed));
-    /// assert_eq!(lock.try_share(), TryLockResult::Failed);
+    /// assert_eq!(lock.try_share(), Err(TryLockError::WouldBlock));
     /// ```
     #[inline]
     pub fn lock_sync_with<F: FnOnce()>(&self, mut begin_wait: F) -> bool {
@@ -318,29 +316,33 @@ impl Lock {
     ///
     /// Returns `false` if the lock was not free.
     ///
+    /// # Errors
+    ///
+    /// Returns [`TryLockError`] if the lock could not be acquired.
+    ///
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockResult};
+    /// use saa::{Lock, TryLockError};
     ///
     /// let lock = Lock::default();
     ///
-    /// assert_eq!(lock.try_lock(), TryLockResult::Acquired);
-    /// assert_eq!(lock.try_share(), TryLockResult::Failed);
-    /// assert_eq!(lock.try_lock(), TryLockResult::Failed);
+    /// assert_eq!(lock.try_lock(), Ok(()));
+    /// assert_eq!(lock.try_share(), Err(TryLockError::WouldBlock));
+    /// assert_eq!(lock.try_lock(), Err(TryLockError::WouldBlock));
     ///
     /// assert!(lock.poison_lock());
-    /// assert_eq!(lock.try_lock(), TryLockResult::Poisoned);
+    /// assert_eq!(lock.try_lock(), Err(TryLockError::Poisoned));
     /// ```
     #[inline]
-    pub fn try_lock(&self) -> TryLockResult {
+    pub fn try_lock(&self) -> Result<(), TryLockError> {
         let result = self.try_lock_internal(self.state.load(Acquire)).0;
         if result == Self::ACQUIRED {
-            TryLockResult::Acquired
+            Ok(())
         } else if result == Self::POISONED {
-            TryLockResult::Poisoned
+            Err(TryLockError::Poisoned)
         } else {
-            TryLockResult::Failed
+            Err(TryLockError::WouldBlock)
         }
     }
 
@@ -374,7 +376,7 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockResult};
+    /// use saa::{Lock, TryLockError};
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
     /// let lock = Lock::default();
@@ -382,7 +384,7 @@ impl Lock {
     /// lock.share_sync();
     ///
     /// assert!(lock.is_shared(Relaxed));
-    /// assert_eq!(lock.try_lock(), TryLockResult::Failed);
+    /// assert_eq!(lock.try_lock(), Err(TryLockError::WouldBlock));
     /// ```
     #[inline]
     pub fn share_sync(&self) -> bool {
@@ -439,7 +441,7 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockResult};
+    /// use saa::{Lock, TryLockError};
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
     /// let lock = Lock::default();
@@ -447,7 +449,7 @@ impl Lock {
     /// lock.share_sync();
     ///
     /// assert!(lock.is_shared(Relaxed));
-    /// assert_eq!(lock.try_lock(), TryLockResult::Failed);
+    /// assert_eq!(lock.try_lock(), Err(TryLockError::WouldBlock));
     /// ```
     #[inline]
     pub fn share_sync_with<F: FnOnce()>(&self, mut begin_wait: F) -> bool {
@@ -475,26 +477,30 @@ impl Lock {
     /// Returns `false` if an exclusive lock is held, the number of shared owners has reached
     /// [`Self::MAX_SHARED_OWNERS`], or the lock is poisoned.
     ///
+    /// # Errors
+    ///
+    /// Returns [`TryLockError`] if the lock could not be acquired.
+    ///
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockResult};
+    /// use saa::{Lock, TryLockError};
     ///
     /// let lock = Lock::default();
     ///
-    /// assert_eq!(lock.try_share(), TryLockResult::Acquired);
-    /// assert_eq!(lock.try_share(), TryLockResult::Acquired);
-    /// assert_eq!(lock.try_lock(), TryLockResult::Failed);
+    /// assert!(lock.try_share().is_ok());
+    /// assert!(lock.try_share().is_ok());
+    /// assert_eq!(lock.try_lock(), Err(TryLockError::WouldBlock));
     /// ```
     #[inline]
-    pub fn try_share(&self) -> TryLockResult {
+    pub fn try_share(&self) -> Result<(), TryLockError> {
         let result = self.try_share_internal(self.state.load(Acquire)).0;
         if result == Self::ACQUIRED {
-            TryLockResult::Acquired
+            Ok(())
         } else if result == Self::POISONED {
-            TryLockResult::Poisoned
+            Err(TryLockError::Poisoned)
         } else {
-            TryLockResult::Failed
+            Err(TryLockError::WouldBlock)
         }
     }
 
@@ -565,7 +571,7 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockResult};
+    /// use saa::{Lock, TryLockError};
     ///
     /// let lock = Lock::default();
     ///
@@ -574,7 +580,7 @@ impl Lock {
     /// assert!(lock.release_lock());
     /// assert!(!lock.release_lock());
     ///
-    /// assert_eq!(lock.try_share(), TryLockResult::Acquired);
+    /// assert!(lock.try_share().is_ok());
     /// assert!(!lock.release_lock());
     /// assert!(lock.release_share());
     ///
@@ -676,7 +682,7 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockResult};
+    /// use saa::{Lock, TryLockError};
     ///
     /// let lock = Lock::default();
     ///
@@ -685,11 +691,11 @@ impl Lock {
     ///
     /// assert!(lock.release_share());
     ///
-    /// assert_eq!(lock.try_lock(), TryLockResult::Failed);
+    /// assert_eq!(lock.try_lock(), Err(TryLockError::WouldBlock));
     /// assert!(lock.release_share());
     ///
     /// assert!(!lock.release_share());
-    /// assert_eq!(lock.try_lock(), TryLockResult::Acquired);
+    /// assert!(lock.try_lock().is_ok());
     ///
     /// lock.poison_lock();
     ///
