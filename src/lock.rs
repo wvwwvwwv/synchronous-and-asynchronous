@@ -314,11 +314,9 @@ impl Lock {
 
     /// Tries to acquire an exclusive lock.
     ///
-    /// Returns `false` if the lock was not free.
-    ///
     /// # Errors
     ///
-    /// Returns [`TryLockError`] if the lock could not be acquired.
+    /// Returns a [`TryLockError`] if the lock is not free or poisoned.
     ///
     /// # Examples
     ///
@@ -474,12 +472,10 @@ impl Lock {
 
     /// Tries to acquire a shared lock.
     ///
-    /// Returns `false` if an exclusive lock is held, the number of shared owners has reached
-    /// [`Self::MAX_SHARED_OWNERS`], or the lock is poisoned.
-    ///
     /// # Errors
     ///
-    /// Returns [`TryLockError`] if the lock could not be acquired.
+    /// Returns a [`TryLockError`] if an exclusive lock is held, the number of shared owners has
+    /// reached [`Self::MAX_SHARED_OWNERS`], or the lock is poisoned.
     ///
     /// # Examples
     ///

@@ -25,7 +25,7 @@ assert_eq!(Lock::MAX_SHARED_OWNERS, 62);
 
 let lock = Lock::default();
 
-assert!(lock.lock_sync());
+assert!(lock.try_lock().is_ok());
 assert_eq!(lock.try_lock(), Err(TryLockError::WouldBlock));
 assert_eq!(lock.try_share(), Err(TryLockError::WouldBlock));
 
