@@ -138,6 +138,7 @@ impl Gate {
     /// ```
     #[inline]
     pub fn reset(&self) -> Option<State> {
+        #[allow(deprecated)]
         match self.state.fetch_update(Relaxed, Relaxed, |value| {
             let state = State::from(value.addr() & WaitQueue::DATA_MASK);
             if state == State::Controlled {
@@ -519,6 +520,7 @@ impl Gate {
     /// Returns `(prev_state, count)` where `prev_state` is the previous state of the Gate and
     /// `count` is the number of tasks that were woken up.
     fn wake_all(&self, next_state: Option<State>, error: Option<Error>) -> (State, usize) {
+        #[allow(deprecated)]
         match self.state.fetch_update(AcqRel, Acquire, |value| {
             if let Some(new_value) = next_state {
                 Some(without_provenance_mut(u8::from(new_value) as usize))

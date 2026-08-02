@@ -196,6 +196,7 @@ pub(crate) trait SyncPrimitive: Sized {
             });
             debug_assert!(!reset_failed || !unlocked);
 
+            #[allow(deprecated)]
             if !reset_failed && !unlocked {
                 unlocked = self
                     .state()
@@ -215,6 +216,7 @@ pub(crate) trait SyncPrimitive: Sized {
                     .is_ok();
             }
 
+            #[allow(deprecated)]
             if !unlocked {
                 state = self
                     .state()

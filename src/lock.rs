@@ -699,6 +699,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn release_share(&self) -> bool {
+        #[allow(deprecated)]
         match self.state.fetch_update(Release, Relaxed, |state| {
             if state.addr() != 0 && state.addr() <= Self::MAX_SHARED_OWNERS {
                 Some(state.map_addr(|addr| addr - 1))
@@ -761,6 +762,7 @@ impl Lock {
     /// Tries to acquire a shared lock with spin-backoff.
     #[inline]
     fn try_share_internal_spin(&self) -> (u8, *mut ()) {
+        #[allow(deprecated)]
         let Err(mut state) = self.state.fetch_update(Acquire, Acquire, |state| {
             if state.addr() < Self::MAX_SHARED_OWNERS {
                 Some(state.map_addr(|addr| addr + 1))
