@@ -715,27 +715,19 @@ impl Lock {
     /// Tries to acquire an exclusive lock with spin-backoff.
     #[inline]
     fn try_lock_internal_spin(&self) -> (u8, *mut ()) {
-        let Err(mut state) = self.state.compare_exchange(
-            null_mut(),
-            without_provenance_mut(WaitQueue::DATA_MASK),
-            Acquire,
-            Acquire,
-        ) else {
+        if self
+            .state
+            .compare_exchange(
+                null_mut(),
+                without_provenance_mut(WaitQueue::DATA_MASK),
+                Acquire,
+                Acquire,
+            )
+            .is_ok()
+        {
             return (Self::ACQUIRED, null_mut());
-        };
-        let mut result;
-        let spin_start = Instant::now();
-        loop {
-            (result, state) = self.try_lock_internal(state);
-            if result != Self::NOT_ACQUIRED {
-                return (result, state);
-            }
-            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
-                spin_loop();
-            } else {
-                return (result, state);
-            }
         }
+        Self::spin_until(self, Self::try_lock_internal)
     }
 
     /// Tries to acquire an exclusive lock.
@@ -763,28 +755,20 @@ impl Lock {
     #[inline]
     fn try_share_internal_spin(&self) -> (u8, *mut ()) {
         #[allow(deprecated)]
-        let Err(mut state) = self.state.fetch_update(Acquire, Acquire, |state| {
-            if state.addr() < Self::MAX_SHARED_OWNERS {
-                Some(state.map_addr(|addr| addr + 1))
-            } else {
-                None
-            }
-        }) else {
+        if self
+            .state
+            .fetch_update(Acquire, Acquire, |state| {
+                if state.addr() < Self::MAX_SHARED_OWNERS {
+                    Some(state.map_addr(|addr| addr + 1))
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+        {
             return (Self::ACQUIRED, null_mut());
-        };
-        let mut result;
-        let spin_start = Instant::now();
-        loop {
-            (result, state) = self.try_share_internal(state);
-            if result != Self::NOT_ACQUIRED {
-                return (result, state);
-            }
-            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
-                spin_loop();
-            } else {
-                return (result, state);
-            }
         }
+        Self::spin_until(self, Self::try_share_internal)
     }
 
     /// Tries to acquire a shared lock.
@@ -879,6 +863,23 @@ impl Lock {
                 }
                 Err(new_state) => state = new_state,
             }
+        }
+    }
+
+    /// Spins a fixed amount of time until the condition is met.
+    #[cold]
+    fn spin_until<F: FnMut(&Self, *mut ()) -> (u8, *mut ())>(&self, mut cond: F) -> (u8, *mut ()) {
+        let spin_start = Instant::now();
+        let mut spin_count = 2;
+        loop {
+            for _ in 0..spin_count {
+                spin_loop();
+            }
+            let (result, state) = cond(self, self.state.load(Acquire));
+            if result != Self::NOT_ACQUIRED || spin_start.elapsed() >= WaitQueue::SPIN_DURATION {
+                return (result, state);
+            }
+            spin_count = (spin_count * 2).min(4096);
         }
     }
 }
