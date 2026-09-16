@@ -6,7 +6,6 @@ version = "5.6.0"
 authors = ["wvwwvwwv <wvwwvwwv@proton.me>"]
 edition = "2024"
 rust-version = "1.85.0"
-readme = "README.md"
 repository = "https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous"
 license = "Apache-2.0"
 categories = ["asynchronous", "concurrency", "data-structures"]
