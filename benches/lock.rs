@@ -16,13 +16,13 @@ fn exclusive_unlock_async(c: &mut Criterion) {
         lock.lock_async().await;
         assert!(lock.release_lock());
     }
-    c.bench_function("lock-exclusive-unlock-async", |b| {
+    c.bench_function("Lock: exclusive-unlock-async", |b| {
         b.to_async(FuturesExecutor).iter(test);
     });
 }
 
 fn exclusive_unlock_sync(c: &mut Criterion) {
-    c.bench_function("lock-exclusive-unlock-sync", |b| {
+    c.bench_function("Lock: exclusive-unlock-sync", |b| {
         b.iter(|| {
             let lock = Lock::default();
             lock.lock_sync();
@@ -43,13 +43,13 @@ fn exclusive_unlock_async_with(c: &mut Criterion) {
         assert!(!waited);
         assert!(lock.release_lock());
     }
-    c.bench_function("lock-exclusive-unlock-async-with", |b| {
+    c.bench_function("Lock: exclusive-unlock-async-with", |b| {
         b.to_async(FuturesExecutor).iter(test);
     });
 }
 
 fn exclusive_unlock_sync_with(c: &mut Criterion) {
-    c.bench_function("lock-exclusive-unlock-sync-with", |b| {
+    c.bench_function("Lock: exclusive-unlock-sync-with", |b| {
         b.iter(|| {
             let lock = Lock::default();
             let mut waited = false;
@@ -64,7 +64,7 @@ fn exclusive_unlock_sync_with(c: &mut Criterion) {
 }
 
 fn shared_shared_unlock_unlock(c: &mut Criterion) {
-    c.bench_function("share-shared-unlock-unlock", |b| {
+    c.bench_function("Lock: share-shared-unlock-unlock", |b| {
         b.iter(|| {
             let lock = Lock::default();
             lock.share_sync();
@@ -76,7 +76,7 @@ fn shared_shared_unlock_unlock(c: &mut Criterion) {
 }
 
 fn spin_try_lock(c: &mut Criterion) {
-    c.bench_function("spin_try_lock", |b| {
+    c.bench_function("Lock: spin-try-lock", |b| {
         b.iter_custom(|iters| {
             let lock = Lock::default();
             lock.lock_sync();
@@ -91,7 +91,7 @@ fn spin_try_lock(c: &mut Criterion) {
 }
 
 fn wait_awake(c: &mut Criterion) {
-    c.bench_function("wait_awake", |b| {
+    c.bench_function("Lock: wait-awake", |b| {
         b.iter_custom(|iters| {
             let lock = Arc::new(Lock::default());
             let entered = Arc::new(AtomicBool::new(false));
@@ -149,7 +149,9 @@ fn multi_threaded_workload(iters: u64, num_threads: usize, num_cycles: usize) ->
 macro_rules! multi_threaded {
     ($name:ident, $num_threads:expr, $num_cycles:expr) => {
         fn $name(c: &mut Criterion) {
-            c.bench_function(stringify!($name), |b| {
+            let mut bench_name = "Lock: ".to_owned();
+            bench_name.push_str(stringify!($name));
+            c.bench_function(&bench_name, |b| {
                 b.iter_custom(|iters| multi_threaded_workload(iters, $num_threads, $num_cycles))
             });
         }
@@ -194,7 +196,9 @@ fn multi_threaded_pager_workload(iters: u64, num_threads: usize, num_cycles: usi
 macro_rules! multi_threaded_pager {
     ($name:ident, $num_threads:expr, $num_cycles:expr) => {
         fn $name(c: &mut Criterion) {
-            c.bench_function(stringify!($name), |b| {
+            let mut bench_name = "Lock: ".to_owned();
+            bench_name.push_str(stringify!($name));
+            c.bench_function(&bench_name, |b| {
                 b.iter_custom(|iters| {
                     multi_threaded_pager_workload(iters, $num_threads, $num_cycles)
                 })

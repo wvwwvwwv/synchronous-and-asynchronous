@@ -2,7 +2,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use saa::Semaphore;
 
 fn acquire_release(c: &mut Criterion) {
-    c.bench_function("semaphore-acquire-release", |b| {
+    c.bench_function("Semaphore: acquire-release", |b| {
         b.iter(|| {
             let semaphore = Semaphore::default();
             semaphore.acquire_sync();
@@ -12,7 +12,7 @@ fn acquire_release(c: &mut Criterion) {
 }
 
 fn acquire_acquire_release_release(c: &mut Criterion) {
-    c.bench_function("semaphore-acquire-acquire-release-release", |b| {
+    c.bench_function("Semaphore: acquire-acquire-release-release", |b| {
         b.iter(|| {
             let semaphore = Semaphore::default();
             semaphore.acquire_sync();
@@ -24,7 +24,7 @@ fn acquire_acquire_release_release(c: &mut Criterion) {
 }
 
 fn acquire_many_release_many(c: &mut Criterion) {
-    c.bench_function("semaphore-acquire-many-release-many", |b| {
+    c.bench_function("Semaphore: acquire-many-release-many", |b| {
         b.iter(|| {
             let semaphore = Semaphore::default();
             semaphore.acquire_many_sync(11);
