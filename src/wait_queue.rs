@@ -92,7 +92,7 @@ const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_
 impl WaitQueue {
     /// Maximum spin duration before waiting.
     #[cfg(not(feature = "loom"))]
-    pub(crate) const SPIN_DURATION: Duration = Duration::from_micros(16);
+    pub(crate) const SPIN_DURATION: Duration = Duration::from_micros(32);
     #[cfg(feature = "loom")]
     pub(crate) const SPIN_DURATION: Duration = Duration::ZERO;
 
@@ -283,7 +283,7 @@ impl WaitQueue {
             {
                 return result;
             }
-            spin_count = (spin_count * 2).min(4096);
+            spin_count = (spin_count * 2).min(2048);
             if spin_count == 32 {
                 timer_start.replace(Instant::now());
             }
