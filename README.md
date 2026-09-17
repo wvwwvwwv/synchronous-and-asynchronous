@@ -84,9 +84,9 @@ fn example() {
         *write_guard += 1;
         drop(write_guard);
 
-        let reader_guard = read_async(&rwlock).await;
-        assert_eq!(*reader_guard, 2);
-        drop(reader_guard);
+        let read_guard = read_async(&rwlock).await;
+        assert_eq!(*read_guard, 2);
+        drop(read_guard);
     };
 }
 ```

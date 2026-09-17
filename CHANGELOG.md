@@ -1,5 +1,9 @@
 # Changelog
 
+5.6.1
+
+* Refactor the spin-backoff code.
+
 5.6.0
 
 * API update: `Lock::try_*` methods return `Result<(), TryLockError>`.
@@ -63,7 +67,7 @@
 5.3.0
 
 * API update: remove the `Config` API.
-* Adjust the spin-backoff strategy to outperform `std::sync::Mutex` when mildly contented.
+* Adjust the spin-backoff strategy to outperform `std::sync::Mutex` when mildly contended.
 
 5.2.0
 
