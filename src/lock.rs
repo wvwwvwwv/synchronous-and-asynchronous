@@ -724,7 +724,7 @@ impl Lock {
         }
         WaitQueue::spin_until(
             || self.try_lock_internal(self.state.load(Acquire)),
-            |result| result != Self::NOT_ACQUIRED,
+            |(result, _)| *result != Self::NOT_ACQUIRED,
         )
     }
 
@@ -768,7 +768,7 @@ impl Lock {
         }
         WaitQueue::spin_until(
             || self.try_share_internal(self.state.load(Acquire)),
-            |result| result != Self::NOT_ACQUIRED,
+            |(result, _)| *result != Self::NOT_ACQUIRED,
         )
     }
 
@@ -818,7 +818,7 @@ impl Lock {
                 }
                 (Self::NOT_ACQUIRED, state)
             },
-            |result| result != Self::NOT_ACQUIRED,
+            |(result, _)| *result != Self::NOT_ACQUIRED,
         )
     }
 
@@ -844,7 +844,7 @@ impl Lock {
                             };
                         (result, state)
                     },
-                    |result| result != Self::NOT_ACQUIRED,
+                    |(result, _)| *result != Self::NOT_ACQUIRED,
                 )
                 .1;
                 continue;

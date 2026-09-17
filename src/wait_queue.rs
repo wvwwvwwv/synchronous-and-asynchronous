@@ -266,21 +266,29 @@ impl WaitQueue {
 
     /// Spins a fixed amount of time until the condition is met.
     #[cold]
-    pub(crate) fn spin_until<P: FnMut() -> (u8, *mut ()), C: FnMut(u8) -> bool>(
+    #[inline(never)]
+    pub(crate) fn spin_until<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(
         mut pred: P,
         mut check: C,
-    ) -> (u8, *mut ()) {
-        let spin_start = Instant::now();
+    ) -> R {
+        let mut spin_start: Option<Instant> = None;
         let mut spin_count = 2;
         loop {
             for _ in 0..spin_count {
                 spin_loop();
             }
-            let (result, state) = pred();
-            if check(result) || (spin_count > 64 && spin_start.elapsed() >= Self::SPIN_DURATION) {
-                return (result, state);
+            let result = pred();
+            if check(&result)
+                || spin_start
+                    .as_ref()
+                    .is_some_and(|t| t.elapsed() > Self::SPIN_DURATION)
+            {
+                return result;
             }
             spin_count = (spin_count * 2).min(4096);
+            if spin_count == 32 {
+                spin_start.replace(Instant::now());
+            }
         }
     }
 }
@@ -527,15 +535,9 @@ impl Entry {
             if let Some(result) = self.try_consume_result() {
                 return result;
             }
-            let mut result = None;
-            WaitQueue::spin_until(
-                || {
-                    result = self.try_consume_result();
-                    (result.is_some().into(), null_mut())
-                },
-                |result| result == 1,
-            );
-            if let Some(result) = result {
+            if let Some(result) =
+                WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some)
+            {
                 return result;
             }
 
@@ -615,15 +617,7 @@ impl Entry {
         if let Some(result) = self.try_consume_result() {
             return Poll::Ready(result);
         }
-        let mut result = None;
-        WaitQueue::spin_until(
-            || {
-                result = self.try_consume_result();
-                (result.is_some().into(), null_mut())
-            },
-            |result| result == 1,
-        );
-        if let Some(result) = result {
+        if let Some(result) = WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some) {
             return Poll::Ready(result);
         }
 
