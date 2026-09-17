@@ -91,11 +91,8 @@ const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_
 
 impl WaitQueue {
     /// Maximum spin duration before waiting.
-    ///
-    /// `spin_loop()` takes 5ns - 20ns depending on the CPU architecture, making the number of
-    /// retries in a spin loop `~1K`.
     #[cfg(not(feature = "loom"))]
-    pub(crate) const SPIN_DURATION: Duration = Duration::from_micros(16);
+    pub(crate) const SPIN_DURATION: Duration = Duration::from_micros(32);
     #[cfg(feature = "loom")]
     pub(crate) const SPIN_DURATION: Duration = Duration::ZERO;
 
@@ -262,6 +259,35 @@ impl WaitQueue {
             })
             .cast::<u64>();
         (anchor_ptr, offset)
+    }
+
+    /// Spins a fixed amount of time until the condition is met.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn spin_until<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(
+        mut pred: P,
+        mut check: C,
+    ) -> R {
+        let mut spin_count = 2;
+        let mut timer_start: Option<Instant> = None;
+        loop {
+            for _ in 0..spin_count {
+                spin_loop();
+            }
+            let result = pred();
+            if check(&result)
+                || cfg!(feature = "loom")
+                || timer_start
+                    .as_ref()
+                    .is_some_and(|t| t.elapsed() > Self::SPIN_DURATION)
+            {
+                return result;
+            }
+            spin_count = (spin_count * 2).min(2048);
+            if spin_count == 32 {
+                timer_start.replace(Instant::now());
+            }
+        }
     }
 }
 
@@ -504,16 +530,13 @@ impl Entry {
         };
 
         loop {
-            let spin_start = Instant::now();
-            loop {
-                if let Some(result) = self.try_consume_result() {
-                    return result;
-                }
-                if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
-                    spin_loop();
-                } else {
-                    break;
-                }
+            if let Some(result) = self.try_consume_result() {
+                return result;
+            }
+            if let Some(result) =
+                WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some)
+            {
+                return result;
             }
 
             let state = self.state.load(Acquire);
@@ -541,7 +564,6 @@ impl Entry {
                 // If a result has been set, so the thread may not be signaled.
                 park();
             }
-            spin_loop();
         }
     }
 
@@ -590,16 +612,11 @@ impl Entry {
             return Poll::Ready(Self::ERROR_WRONG_MODE);
         };
 
-        let spin_start = Instant::now();
-        loop {
-            if let Some(result) = self.try_consume_result() {
-                return Poll::Ready(result);
-            }
-            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
-                spin_loop();
-            } else {
-                break;
-            }
+        if let Some(result) = self.try_consume_result() {
+            return Poll::Ready(result);
+        }
+        if let Some(result) = WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some) {
+            return Poll::Ready(result);
         }
 
         let state = self.state.load(Acquire);

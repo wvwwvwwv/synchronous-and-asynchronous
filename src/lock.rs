@@ -1,17 +1,12 @@
 //! [`Lock`] is a low-level locking primitive for both synchronous and asynchronous operations.
 
 use std::fmt;
-#[cfg(not(feature = "loom"))]
-use std::hint::spin_loop;
 use std::pin::Pin;
 use std::ptr::{null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release};
-use std::time::Instant;
 
-#[cfg(feature = "loom")]
-use loom::hint::spin_loop;
 #[cfg(feature = "loom")]
 use loom::sync::atomic::AtomicPtr;
 
@@ -715,27 +710,22 @@ impl Lock {
     /// Tries to acquire an exclusive lock with spin-backoff.
     #[inline]
     fn try_lock_internal_spin(&self) -> (u8, *mut ()) {
-        let Err(mut state) = self.state.compare_exchange(
-            null_mut(),
-            without_provenance_mut(WaitQueue::DATA_MASK),
-            Acquire,
-            Acquire,
-        ) else {
+        if self
+            .state
+            .compare_exchange(
+                null_mut(),
+                without_provenance_mut(WaitQueue::DATA_MASK),
+                Acquire,
+                Acquire,
+            )
+            .is_ok()
+        {
             return (Self::ACQUIRED, null_mut());
-        };
-        let mut result;
-        let spin_start = Instant::now();
-        loop {
-            (result, state) = self.try_lock_internal(state);
-            if result != Self::NOT_ACQUIRED {
-                return (result, state);
-            }
-            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
-                spin_loop();
-            } else {
-                return (result, state);
-            }
         }
+        WaitQueue::spin_until(
+            || self.try_lock_internal(self.state.load(Acquire)),
+            |(result, _)| *result != Self::NOT_ACQUIRED,
+        )
     }
 
     /// Tries to acquire an exclusive lock.
@@ -763,28 +753,23 @@ impl Lock {
     #[inline]
     fn try_share_internal_spin(&self) -> (u8, *mut ()) {
         #[allow(deprecated)]
-        let Err(mut state) = self.state.fetch_update(Acquire, Acquire, |state| {
-            if state.addr() < Self::MAX_SHARED_OWNERS {
-                Some(state.map_addr(|addr| addr + 1))
-            } else {
-                None
-            }
-        }) else {
+        if self
+            .state
+            .fetch_update(Acquire, Acquire, |state| {
+                if state.addr() < Self::MAX_SHARED_OWNERS {
+                    Some(state.map_addr(|addr| addr + 1))
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+        {
             return (Self::ACQUIRED, null_mut());
-        };
-        let mut result;
-        let spin_start = Instant::now();
-        loop {
-            (result, state) = self.try_share_internal(state);
-            if result != Self::NOT_ACQUIRED {
-                return (result, state);
-            }
-            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
-                spin_loop();
-            } else {
-                return (result, state);
-            }
         }
+        WaitQueue::spin_until(
+            || self.try_share_internal(self.state.load(Acquire)),
+            |(result, _)| *result != Self::NOT_ACQUIRED,
+        )
     }
 
     /// Tries to acquire a shared lock.
@@ -821,22 +806,21 @@ impl Lock {
         } else if state.addr() == Self::POISONED_STATE {
             return (Self::POISONED, state);
         }
-        let spin_start = Instant::now();
-        loop {
-            state = self.state.load(Acquire);
-            if ((state.addr() & WaitQueue::DATA_MASK) == 0)
-                || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
-            {
-                return (Self::ACQUIRED, state);
-            } else if state.addr() == Self::POISONED_STATE {
-                return (Self::POISONED, state);
-            }
-            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
-                spin_loop();
-            } else {
-                return (Self::NOT_ACQUIRED, state);
-            }
-        }
+
+        WaitQueue::spin_until(
+            || {
+                state = self.state.load(Acquire);
+                if ((state.addr() & WaitQueue::DATA_MASK) == 0)
+                    || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
+                {
+                    return (Self::ACQUIRED, state);
+                } else if state.addr() == Self::POISONED_STATE {
+                    return (Self::POISONED, state);
+                }
+                (Self::NOT_ACQUIRED, state)
+            },
+            |(result, _)| *result != Self::NOT_ACQUIRED,
+        )
     }
 
     /// Poisons the lock.
@@ -850,8 +834,20 @@ impl Lock {
             }
             if state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
                 // This only happens when an asynchronous task is being cancelled.
-                spin_loop();
-                state = self.state.load(Relaxed);
+                state = WaitQueue::spin_until(
+                    || {
+                        let state = self.state.load(Acquire);
+                        let result =
+                            if state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
+                                Self::NOT_ACQUIRED
+                            } else {
+                                Self::ACQUIRED
+                            };
+                        (result, state)
+                    },
+                    |(result, _)| *result != Self::NOT_ACQUIRED,
+                )
+                .1;
                 continue;
             }
 
