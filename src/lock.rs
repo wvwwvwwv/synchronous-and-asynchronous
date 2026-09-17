@@ -806,6 +806,7 @@ impl Lock {
         } else if state.addr() == Self::POISONED_STATE {
             return (Self::POISONED, state);
         }
+
         WaitQueue::spin_until(
             || {
                 state = self.state.load(Acquire);

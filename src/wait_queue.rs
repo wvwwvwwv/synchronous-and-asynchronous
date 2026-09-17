@@ -91,9 +91,6 @@ const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_
 
 impl WaitQueue {
     /// Maximum spin duration before waiting.
-    ///
-    /// `spin_loop()` takes 5ns - 20ns depending on the CPU architecture, making the number of
-    /// retries in a spin loop `~1K`.
     #[cfg(not(feature = "loom"))]
     pub(crate) const SPIN_DURATION: Duration = Duration::from_micros(16);
     #[cfg(feature = "loom")]
@@ -271,15 +268,15 @@ impl WaitQueue {
         mut pred: P,
         mut check: C,
     ) -> R {
-        let mut spin_start: Option<Instant> = None;
         let mut spin_count = 2;
+        let mut timer_start: Option<Instant> = None;
         loop {
             for _ in 0..spin_count {
                 spin_loop();
             }
             let result = pred();
             if check(&result)
-                || spin_start
+                || timer_start
                     .as_ref()
                     .is_some_and(|t| t.elapsed() > Self::SPIN_DURATION)
             {
@@ -287,7 +284,7 @@ impl WaitQueue {
             }
             spin_count = (spin_count * 2).min(4096);
             if spin_count == 32 {
-                spin_start.replace(Instant::now());
+                timer_start.replace(Instant::now());
             }
         }
     }
