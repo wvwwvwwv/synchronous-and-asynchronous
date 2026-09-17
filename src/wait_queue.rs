@@ -263,6 +263,26 @@ impl WaitQueue {
             .cast::<u64>();
         (anchor_ptr, offset)
     }
+
+    /// Spins a fixed amount of time until the condition is met.
+    #[cold]
+    pub(crate) fn spin_until<P: FnMut() -> (u8, *mut ()), C: FnMut(u8) -> bool>(
+        mut pred: P,
+        mut check: C,
+    ) -> (u8, *mut ()) {
+        let spin_start = Instant::now();
+        let mut spin_count = 2;
+        loop {
+            for _ in 0..spin_count {
+                spin_loop();
+            }
+            let (result, state) = pred();
+            if check(result) || (spin_count > 64 && spin_start.elapsed() >= Self::SPIN_DURATION) {
+                return (result, state);
+            }
+            spin_count = (spin_count * 2).min(4096);
+        }
+    }
 }
 
 impl Drop for WaitQueue {
@@ -504,16 +524,19 @@ impl Entry {
         };
 
         loop {
-            let spin_start = Instant::now();
-            loop {
-                if let Some(result) = self.try_consume_result() {
-                    return result;
-                }
-                if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
-                    spin_loop();
-                } else {
-                    break;
-                }
+            if let Some(result) = self.try_consume_result() {
+                return result;
+            }
+            let mut result = None;
+            WaitQueue::spin_until(
+                || {
+                    result = self.try_consume_result();
+                    (result.is_some().into(), null_mut())
+                },
+                |result| result == 1,
+            );
+            if let Some(result) = result {
+                return result;
             }
 
             let state = self.state.load(Acquire);
@@ -541,7 +564,6 @@ impl Entry {
                 // If a result has been set, so the thread may not be signaled.
                 park();
             }
-            spin_loop();
         }
     }
 
@@ -590,16 +612,19 @@ impl Entry {
             return Poll::Ready(Self::ERROR_WRONG_MODE);
         };
 
-        let spin_start = Instant::now();
-        loop {
-            if let Some(result) = self.try_consume_result() {
-                return Poll::Ready(result);
-            }
-            if spin_start.elapsed() < WaitQueue::SPIN_DURATION {
-                spin_loop();
-            } else {
-                break;
-            }
+        if let Some(result) = self.try_consume_result() {
+            return Poll::Ready(result);
+        }
+        let mut result = None;
+        WaitQueue::spin_until(
+            || {
+                result = self.try_consume_result();
+                (result.is_some().into(), null_mut())
+            },
+            |result| result == 1,
+        );
+        if let Some(result) = result {
+            return Poll::Ready(result);
         }
 
         let state = self.state.load(Acquire);
