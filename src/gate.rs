@@ -554,7 +554,7 @@ impl Gate {
             let state = self.state.load(Acquire);
             match State::from(state.addr() & WaitQueue::DATA_MASK) {
                 State::Controlled => {
-                    if !self.try_push_wait_queue_entry(pager.wait_queue(), state) {
+                    if !self.try_push_wait_queue_entry(pager.wait_queue(), state, |_| false) {
                         continue;
                     }
                     begin_wait();

@@ -1,5 +1,9 @@
 # Changelog
 
+5.6.2
+
+* More aggressive use of the wait queue.
+
 5.6.1
 
 * Refactor the spin-backoff code.

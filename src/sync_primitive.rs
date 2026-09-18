@@ -27,28 +27,37 @@ pub(crate) trait SyncPrimitive: Sized {
     #[cold]
     #[inline(never)]
     #[must_use]
-    fn try_push_wait_queue_entry(&self, wait_queue: Pin<&WaitQueue>, state: *mut ()) -> bool {
+    fn try_push_wait_queue_entry<R: Fn(*mut ()) -> bool>(
+        &self,
+        wait_queue: Pin<&WaitQueue>,
+        mut state: *mut (),
+        retry: R,
+    ) -> bool {
         let anchor_ptr = wait_queue.anchor_ptr().0;
         debug_assert_eq!(anchor_ptr.addr() & (!WaitQueue::ADDR_MASK), 0);
 
-        let tail_anchor_ptr = WaitQueue::to_anchor_ptr(state);
-        Entry::entry_ref(wait_queue.entry_ptr()).update_next_entry_anchor_ptr(tail_anchor_ptr);
+        loop {
+            let tail_anchor_ptr = WaitQueue::to_anchor_ptr(state);
+            Entry::entry_ref(wait_queue.entry_ptr()).update_next_entry_anchor_ptr(tail_anchor_ptr);
 
-        // The anchor pointer, instead of an entry pointer, is stored in the state.
-        let next_state = anchor_ptr
-            .map_addr(|addr| addr | (state.addr() & (!WaitQueue::ADDR_MASK)))
-            .cast::<()>()
-            .cast_mut();
-        if self
-            .state()
-            .compare_exchange(state, next_state, AcqRel, Acquire)
-            .is_ok()
-        {
-            // The entry cannot be dropped until the result is acknowledged.
-            Entry::entry_ref(wait_queue.entry_ptr()).set_pollable();
-            true
-        } else {
-            false
+            // The anchor pointer, instead of an entry pointer, is stored in the state.
+            let next_state = anchor_ptr
+                .map_addr(|addr| addr | (state.addr() & (!WaitQueue::ADDR_MASK)))
+                .cast::<()>()
+                .cast_mut();
+            if let Err(new_state) = self
+                .state()
+                .compare_exchange(state, next_state, AcqRel, Acquire)
+            {
+                if !retry(new_state) {
+                    return false;
+                }
+                state = new_state;
+            } else {
+                // The entry cannot be dropped until the result is acknowledged.
+                Entry::entry_ref(wait_queue.entry_ptr()).set_pollable();
+                return true;
+            }
         }
     }
 
@@ -59,11 +68,12 @@ pub(crate) trait SyncPrimitive: Sized {
     /// whether to execute it.
     #[cold]
     #[inline(never)]
-    fn wait_resources_sync<F: FnOnce()>(
+    fn wait_resources_sync<F: FnOnce(), R: Fn(*mut ()) -> bool>(
         &self,
         state: *mut (),
         opcode: Opcode,
         begin_wait: F,
+        retry: R,
     ) -> Result<u8, F> {
         debug_assert!(
             state.addr() & WaitQueue::ADDR_MASK != 0 || state.addr() & WaitQueue::DATA_MASK != 0
@@ -71,7 +81,7 @@ pub(crate) trait SyncPrimitive: Sized {
 
         let pinned_wait_queue = pin!(WaitQueue::default());
         pinned_wait_queue.as_ref().construct(self, opcode, true);
-        if self.try_push_wait_queue_entry(pinned_wait_queue.as_ref(), state) {
+        if self.try_push_wait_queue_entry(pinned_wait_queue.as_ref(), state, retry) {
             begin_wait();
             Ok(Entry::entry_ref(pinned_wait_queue.entry_ptr()).poll_result_sync())
         } else {

@@ -259,7 +259,9 @@ impl Lock {
             let async_wait = WaitQueue::default();
             let async_wait_pinned = async_wait.pin();
             async_wait_pinned.construct(self, Opcode::Exclusive, false);
-            if self.try_push_wait_queue_entry(async_wait_pinned, state) {
+            if self.try_push_wait_queue_entry(async_wait_pinned, state, |state| {
+                Self::need_wait(state, Mode::Exclusive)
+            }) {
                 begin_wait();
                 result = async_wait_pinned.await;
                 debug_assert!(result == Self::ACQUIRED || result == Self::POISONED);
@@ -297,7 +299,9 @@ impl Lock {
             }
             debug_assert_eq!(result, Self::NOT_ACQUIRED);
 
-            match self.wait_resources_sync(state, Opcode::Exclusive, begin_wait) {
+            match self.wait_resources_sync(state, Opcode::Exclusive, begin_wait, |state| {
+                Self::need_wait(state, Mode::Exclusive)
+            }) {
                 Ok(result) => {
                     debug_assert!(result == Self::ACQUIRED || result == Self::POISONED);
                     return result == Self::ACQUIRED;
@@ -417,7 +421,9 @@ impl Lock {
             let async_wait = WaitQueue::default();
             let async_wait_pinned = async_wait.pin();
             async_wait_pinned.construct(self, Opcode::Shared, false);
-            if self.try_push_wait_queue_entry(async_wait_pinned, state) {
+            if self.try_push_wait_queue_entry(async_wait_pinned, state, |state| {
+                Self::need_wait(state, Mode::Shared)
+            }) {
                 begin_wait();
                 result = async_wait_pinned.await;
                 debug_assert!(result == Self::ACQUIRED || result == Self::POISONED);
@@ -455,7 +461,9 @@ impl Lock {
             }
             debug_assert_eq!(result, Self::NOT_ACQUIRED);
 
-            match self.wait_resources_sync(state, Opcode::Shared, begin_wait) {
+            match self.wait_resources_sync(state, Opcode::Shared, begin_wait, |state| {
+                Self::need_wait(state, Mode::Shared)
+            }) {
                 Ok(result) => {
                     debug_assert!(result == Self::ACQUIRED || result == Self::POISONED);
                     return result == Self::ACQUIRED;
@@ -548,7 +556,9 @@ impl Lock {
                 Entry::set_result(pager.wait_queue().entry_ptr(), result);
                 break;
             }
-            if self.try_push_wait_queue_entry(pager.wait_queue(), state) {
+            if self.try_push_wait_queue_entry(pager.wait_queue(), state, |state| {
+                Self::need_wait(state, mode)
+            }) {
                 break;
             }
         }
@@ -875,6 +885,22 @@ impl Lock {
                 }
                 Err(new_state) => state = new_state,
             }
+        }
+    }
+
+    /// Checks if waiting through its [`WaitQueue`] is necessary.
+    ///
+    /// Immediately returns `false`, if the lock is poisoned, or `true` if the [`WaitQueue`] is not
+    /// empty.
+    fn need_wait(state: *mut (), mode: Mode) -> bool {
+        if state.addr() == Self::POISONED_STATE {
+            return false;
+        } else if (state.addr() & WaitQueue::ADDR_MASK) != 0 {
+            return true;
+        }
+        match mode {
+            Mode::Exclusive | Mode::WaitExclusive => state.addr() != 0,
+            Mode::Shared | Mode::WaitShared => state.addr() >= Self::MAX_SHARED_OWNERS,
         }
     }
 }

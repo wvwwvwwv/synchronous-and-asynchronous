@@ -332,7 +332,7 @@ impl Semaphore {
             let async_wait = WaitQueue::default();
             let async_wait_pinned = async_wait.pin();
             async_wait_pinned.construct(self, Opcode::Semaphore(count), false);
-            if self.try_push_wait_queue_entry(async_wait_pinned, state) {
+            if self.try_push_wait_queue_entry(async_wait_pinned, state, |_| false) {
                 begin_wait();
                 async_wait_pinned.await;
                 return true;
@@ -373,7 +373,7 @@ impl Semaphore {
             }
             // The value is checked in `try_acquire_internal`.
             if let Err(returned) =
-                self.wait_resources_sync(state, Opcode::Semaphore(count), begin_wait)
+                self.wait_resources_sync(state, Opcode::Semaphore(count), begin_wait, |_| false)
             {
                 begin_wait = returned;
             } else {
@@ -455,7 +455,7 @@ impl Semaphore {
                 Entry::set_result(pager.wait_queue().entry_ptr(), 0);
                 break;
             }
-            if self.try_push_wait_queue_entry(pager.wait_queue(), state) {
+            if self.try_push_wait_queue_entry(pager.wait_queue(), state, |_| false) {
                 break;
             }
         }
