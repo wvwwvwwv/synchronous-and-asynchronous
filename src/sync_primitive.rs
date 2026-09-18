@@ -25,7 +25,6 @@ pub(crate) trait SyncPrimitive: Sized {
 
     /// Attempts to push a wait queue entry into the wait queue.
     #[cold]
-    #[inline(never)]
     #[must_use]
     fn try_push_wait_queue_entry<R: Fn(*mut ()) -> bool>(
         &self,

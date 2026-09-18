@@ -276,10 +276,10 @@ impl WaitQueue {
             }
             let result = pred();
             if check(&result)
-                || cfg!(feature = "loom")
                 || timer_start
                     .as_ref()
                     .is_some_and(|t| t.elapsed() > Self::SPIN_DURATION)
+                || cfg!(feature = "loom")
             {
                 return result;
             }

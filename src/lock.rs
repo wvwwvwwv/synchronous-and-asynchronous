@@ -333,7 +333,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn try_lock(&self) -> Result<(), TryLockError> {
-        let result = self.try_lock_internal(self.state.load(Acquire)).0;
+        let result = self.try_lock_internal().0;
         if result == Self::ACQUIRED {
             Ok(())
         } else if result == Self::POISONED {
@@ -493,7 +493,7 @@ impl Lock {
     /// ```
     #[inline]
     pub fn try_share(&self) -> Result<(), TryLockError> {
-        let result = self.try_share_internal(self.state.load(Acquire)).0;
+        let result = self.try_share_internal().0;
         if result == Self::ACQUIRED {
             Ok(())
         } else if result == Self::POISONED {
@@ -704,17 +704,17 @@ impl Lock {
     /// ```
     #[inline]
     pub fn release_share(&self) -> bool {
-        #[allow(deprecated)]
-        match self.state.fetch_update(Release, Relaxed, |state| {
-            if state.addr() != 0 && state.addr() <= Self::MAX_SHARED_OWNERS {
-                Some(state.map_addr(|addr| addr - 1))
-            } else {
-                None
-            }
-        }) {
-            Ok(_) => true,
-            Err(state) => self.release_loop(state, Opcode::Shared),
+        let state = self.state.load(Relaxed);
+        if state.addr() != 0
+            && state.addr() <= Self::MAX_SHARED_OWNERS
+            && self
+                .state
+                .compare_exchange_weak(state, state.map_addr(|addr| addr - 1), Release, Relaxed)
+                .is_ok()
+        {
+            return true;
         }
+        self.release_loop(self.state.load(Relaxed), Opcode::Shared)
     }
 
     /// Tries to acquire an exclusive lock with spin-backoff.
@@ -733,14 +733,15 @@ impl Lock {
             return (Self::ACQUIRED, null_mut());
         }
         WaitQueue::spin_until(
-            || self.try_lock_internal(self.state.load(Acquire)),
+            || self.try_lock_internal(),
             |(result, _)| *result != Self::NOT_ACQUIRED,
         )
     }
 
     /// Tries to acquire an exclusive lock.
     #[inline]
-    fn try_lock_internal(&self, mut state: *mut ()) -> (u8, *mut ()) {
+    fn try_lock_internal(&self) -> (u8, *mut ()) {
+        let mut state = self.state.load(Acquire);
         loop {
             if state.addr() == Self::POISONED_STATE {
                 return (Self::POISONED, state);
@@ -762,29 +763,25 @@ impl Lock {
     /// Tries to acquire a shared lock with spin-backoff.
     #[inline]
     fn try_share_internal_spin(&self) -> (u8, *mut ()) {
-        #[allow(deprecated)]
-        if self
-            .state
-            .fetch_update(Acquire, Acquire, |state| {
-                if state.addr() < Self::MAX_SHARED_OWNERS {
-                    Some(state.map_addr(|addr| addr + 1))
-                } else {
-                    None
-                }
-            })
-            .is_ok()
+        let state = self.state.load(Acquire);
+        if state.addr() < Self::MAX_SHARED_OWNERS
+            && self
+                .state
+                .compare_exchange_weak(state, state.map_addr(|addr| addr + 1), Acquire, Acquire)
+                .is_ok()
         {
             return (Self::ACQUIRED, null_mut());
         }
         WaitQueue::spin_until(
-            || self.try_share_internal(self.state.load(Acquire)),
+            || self.try_share_internal(),
             |(result, _)| *result != Self::NOT_ACQUIRED,
         )
     }
 
     /// Tries to acquire a shared lock.
     #[inline]
-    fn try_share_internal(&self, mut state: *mut ()) -> (u8, *mut ()) {
+    fn try_share_internal(&self) -> (u8, *mut ()) {
+        let mut state = self.state.load(Acquire);
         loop {
             if state.addr() == Self::POISONED_STATE {
                 return (Self::POISONED, state);
@@ -806,29 +803,13 @@ impl Lock {
     /// Tries to wait for a lock to be in a desired state with spin-backoff.
     #[inline]
     fn try_wait_internal_spin(&self, mode: Mode) -> (u8, *mut ()) {
-        let mut state = self.state.load(Acquire);
-
-        // Return if the lock state is bound to change, or this thread can acquire the lock.
-        if ((state.addr() & WaitQueue::DATA_MASK) == 0)
-            || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
-        {
-            return (Self::ACQUIRED, state);
-        } else if state.addr() == Self::POISONED_STATE {
-            return (Self::POISONED, state);
+        let (result, state) = self.dry_run(mode);
+        if result != Self::NOT_ACQUIRED {
+            return (result, state);
         }
 
         WaitQueue::spin_until(
-            || {
-                state = self.state.load(Acquire);
-                if ((state.addr() & WaitQueue::DATA_MASK) == 0)
-                    || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
-                {
-                    return (Self::ACQUIRED, state);
-                } else if state.addr() == Self::POISONED_STATE {
-                    return (Self::POISONED, state);
-                }
-                (Self::NOT_ACQUIRED, state)
-            },
+            || self.dry_run(mode),
             |(result, _)| *result != Self::NOT_ACQUIRED,
         )
     }
@@ -892,6 +873,7 @@ impl Lock {
     ///
     /// Immediately returns `false`, if the lock is poisoned, or `true` if the [`WaitQueue`] is not
     /// empty.
+    #[inline]
     fn need_wait(state: *mut (), mode: Mode) -> bool {
         if state.addr() == Self::POISONED_STATE {
             return false;
@@ -901,6 +883,21 @@ impl Lock {
         match mode {
             Mode::Exclusive | Mode::WaitExclusive => state.addr() != 0,
             Mode::Shared | Mode::WaitShared => state.addr() >= Self::MAX_SHARED_OWNERS,
+        }
+    }
+
+    // Checks if the thread can acquire the lock.
+    #[inline]
+    fn dry_run(&self, mode: Mode) -> (u8, *mut ()) {
+        let state = self.state.load(Acquire);
+        if ((state.addr() & WaitQueue::DATA_MASK) == 0)
+            || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
+        {
+            (Self::ACQUIRED, state)
+        } else if state.addr() == Self::POISONED_STATE {
+            (Self::POISONED, state)
+        } else {
+            (Self::NOT_ACQUIRED, state)
         }
     }
 }
