@@ -1,5 +1,5 @@
-//! [`Semaphore`] is a synchronization primitive that allows a fixed number of threads to access a
-//! resource concurrently.
+//! [`Semaphore`] is a synchronization primitive that allows a fixed number of tasks or threads to
+//! access a resource concurrently.
 
 #![deny(unsafe_code)]
 
@@ -19,8 +19,8 @@ use crate::pager::{self, SyncResult};
 use crate::sync_primitive::SyncPrimitive;
 use crate::wait_queue::{Entry, WaitQueue};
 
-/// [`Semaphore`] is a synchronization primitive that allows a fixed number of threads to access a
-/// resource concurrently.
+/// [`Semaphore`] is a synchronization primitive that allows a fixed number of tasks or threads to
+/// access a resource concurrently.
 #[derive(Default)]
 pub struct Semaphore {
     /// [`Semaphore`] state.

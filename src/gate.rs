@@ -162,7 +162,8 @@ impl Gate {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] if the [`Gate`] is not in a [`Controlled`](State::Controlled) state.
+    /// Returns the current [`State`] if the [`Gate`] is not in a [`Controlled`](State::Controlled)
+    /// state.
     ///
     /// # Examples
     ///
@@ -207,7 +208,8 @@ impl Gate {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] if the [`Gate`] is not in a [`Controlled`](State::Controlled) state.
+    /// Returns the current [`State`] if the [`Gate`] is not in a [`Controlled`](State::Controlled)
+    /// state.
     ///
     /// # Examples
     ///
@@ -274,7 +276,7 @@ impl Gate {
     /// Seals the [`Gate`] to disallow tasks from entering.
     ///
     /// Returns the previous state of the [`Gate`] and the number of tasks that were waiting to
-    /// enter the Gate.
+    /// enter the [`Gate`].
     ///
     /// # Examples
     ///
@@ -421,6 +423,7 @@ impl Gate {
     ///
     /// Returns the current state of the [`Gate`]. The callback is invoked when the task starts
     /// waiting.
+    ///
     /// # Errors
     ///
     /// Returns an [`Error`] if it failed to enter the [`Gate`].
@@ -517,7 +520,7 @@ impl Gate {
 
     /// Wakes up all waiting tasks and updates the state.
     ///
-    /// Returns `(prev_state, count)` where `prev_state` is the previous state of the Gate and
+    /// Returns `(prev_state, count)` where `prev_state` is the previous state of the [`Gate`] and
     /// `count` is the number of tasks that were woken up.
     fn wake_all(&self, next_state: Option<State>, error: Option<Error>) -> (State, usize) {
         #[allow(deprecated)]

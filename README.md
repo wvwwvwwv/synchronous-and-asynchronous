@@ -101,7 +101,7 @@ use std::thread;
 
 use saa::Barrier;
 
-// At most `63` concurrent tasks/threads can be synchronized.
+// At most `63` concurrent tasks or threads can be synchronized.
 assert_eq!(Barrier::MAX_TASKS, 63);
 
 let barrier = Arc::new(Barrier::with_count(8));
@@ -129,7 +129,7 @@ for thread in threads {
 ```rust
 use saa::Semaphore;
 
-// At most `63` concurrent tasks/threads can be synchronized.
+// At most `63` tasks or threads can hold permits concurrently.
 assert_eq!(Semaphore::MAX_PERMITS, 63);
 
 let semaphore = Semaphore::default();
@@ -208,7 +208,7 @@ assert_eq!(pinned_pager.poll_sync(), Ok(State::Open));
 Using synchronous methods in an asynchronous context may lead to deadlocks. Consider a scenario where an asynchronous runtime uses two threads to execute three tasks.
 
 * ThreadId(0): `task-0: share-waiting / pending` || `task-1: "synchronous"-lock-waiting`.
-* ThreadId(1): `task-2: release-lock / ready: wake-up task-0` -> `task-2: lock-waiting / pending`.
+* ThreadId(1): `task-2: release-lock / ready: wake up task-0` -> `task-2: lock-waiting / pending`.
 
 In this example, `task-0` has logically acquired a shared lock after `task-2` releases it; however, it may remain in the task queue indefinitely depending on the task scheduling policy.
 

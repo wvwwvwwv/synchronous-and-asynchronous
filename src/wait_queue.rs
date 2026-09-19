@@ -123,7 +123,7 @@ impl WaitQueue {
     ) {
         let (anchor_ptr, offset) = self.anchor_ptr();
         let had_entry = unsafe {
-            // `0` represents the initial state, therefore take the compliment of the offset.
+            // `0` represents the initial state, therefore take the complement of the offset.
             if *anchor_ptr == 0 {
                 *anchor_ptr.cast_mut() = u64::MAX - u64::try_from(offset).unwrap_or(0);
                 false
@@ -561,7 +561,7 @@ impl Entry {
             if (self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET)
                 != Self::RESULT_SET
             {
-                // If a result has been set, so the thread may not be signaled.
+                // The result has not been set, so the thread will be signaled once it is.
                 park();
             }
         }
@@ -580,7 +580,7 @@ impl Entry {
         state & Self::RESULT_FINALIZED == Self::RESULT_FINALIZED
     }
 
-    /// Tries to get the result and acknowledges it.
+    /// Gets the result once available, blocking the current thread until it is acknowledged.
     #[inline]
     pub(crate) fn acknowledge_result_sync(&self) -> u8 {
         loop {

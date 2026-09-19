@@ -39,7 +39,7 @@ impl Opcode {
         }
     }
 
-    /// Converts the operation mode into a `usize` value representing the desired resources.
+    /// Converts the operation type into a `usize` value representing the desired resources.
     #[inline]
     pub(crate) const fn desired_count(self) -> usize {
         match self {
@@ -60,7 +60,7 @@ impl Opcode {
         }
     }
 
-    /// Converts the operation mode into a `usize` value representing the resources held by the
+    /// Converts the operation type into a `usize` value representing the resources held by the
     /// corresponding synchronization primitive.
     #[inline]
     pub(crate) const fn acquired_count(self) -> usize {

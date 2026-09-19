@@ -260,7 +260,7 @@ impl Lock {
             let async_wait_pinned = async_wait.pin();
             async_wait_pinned.construct(self, Opcode::Exclusive, false);
             if self.try_push_wait_queue_entry(async_wait_pinned, state, |state| {
-                Self::need_wait(state, Mode::Exclusive)
+                Self::resolve_state(state, Mode::Exclusive).0 == Self::NOT_ACQUIRED
             }) {
                 begin_wait();
                 result = async_wait_pinned.await;
@@ -300,7 +300,7 @@ impl Lock {
             debug_assert_eq!(result, Self::NOT_ACQUIRED);
 
             match self.wait_resources_sync(state, Opcode::Exclusive, begin_wait, |state| {
-                Self::need_wait(state, Mode::Exclusive)
+                Self::resolve_state(state, Mode::Exclusive).0 == Self::NOT_ACQUIRED
             }) {
                 Ok(result) => {
                     debug_assert!(result == Self::ACQUIRED || result == Self::POISONED);
@@ -422,7 +422,7 @@ impl Lock {
             let async_wait_pinned = async_wait.pin();
             async_wait_pinned.construct(self, Opcode::Shared, false);
             if self.try_push_wait_queue_entry(async_wait_pinned, state, |state| {
-                Self::need_wait(state, Mode::Shared)
+                Self::resolve_state(state, Mode::Shared).0 == Self::NOT_ACQUIRED
             }) {
                 begin_wait();
                 result = async_wait_pinned.await;
@@ -462,7 +462,7 @@ impl Lock {
             debug_assert_eq!(result, Self::NOT_ACQUIRED);
 
             match self.wait_resources_sync(state, Opcode::Shared, begin_wait, |state| {
-                Self::need_wait(state, Mode::Shared)
+                Self::resolve_state(state, Mode::Shared).0 == Self::NOT_ACQUIRED
             }) {
                 Ok(result) => {
                     debug_assert!(result == Self::ACQUIRED || result == Self::POISONED);
@@ -557,7 +557,7 @@ impl Lock {
                 break;
             }
             if self.try_push_wait_queue_entry(pager.wait_queue(), state, |state| {
-                Self::need_wait(state, mode)
+                Self::resolve_state(state, mode).0 == Self::NOT_ACQUIRED
             }) {
                 break;
             }
@@ -803,13 +803,13 @@ impl Lock {
     /// Tries to wait for a lock to be in a desired state with spin-backoff.
     #[inline]
     fn try_wait_internal_spin(&self, mode: Mode) -> (u8, *mut ()) {
-        let (result, state) = self.dry_run(mode);
+        let (result, state) = Self::resolve_state(self.state.load(Acquire), mode);
         if result != Self::NOT_ACQUIRED {
             return (result, state);
         }
 
         WaitQueue::spin_until(
-            || self.dry_run(mode),
+            || Self::resolve_state(self.state.load(Acquire), mode),
             |(result, _)| *result != Self::NOT_ACQUIRED,
         )
     }
@@ -851,7 +851,7 @@ impl Lock {
                 Ok(prev_state) => {
                     // A possible data race where the lock is poisoned while another task is still
                     // processing the wait queue is prevented by the wait queue processing logic;
-                    // `model.rs` proves this.
+                    // `models.rs` proves this.
                     debug_assert_eq!(prev_state.addr() & WaitQueue::LOCKED_FLAG, 0);
                     let anchor_ptr = WaitQueue::to_anchor_ptr(prev_state);
                     if !anchor_ptr.is_null() {
@@ -869,35 +869,20 @@ impl Lock {
         }
     }
 
-    /// Checks if waiting through its [`WaitQueue`] is necessary.
-    ///
-    /// Immediately returns `false`, if the lock is poisoned, or `true` if the [`WaitQueue`] is not
-    /// empty.
+    /// Resolves the supplied state into a locking result.
     #[inline]
-    fn need_wait(state: *mut (), mode: Mode) -> bool {
+    fn resolve_state(state: *mut (), mode: Mode) -> (u8, *mut ()) {
         if state.addr() == Self::POISONED_STATE {
-            return false;
+            return (Self::POISONED, state);
         } else if (state.addr() & WaitQueue::ADDR_MASK) != 0 {
-            return true;
+            return (Self::NOT_ACQUIRED, state);
         }
         match mode {
-            Mode::Exclusive | Mode::WaitExclusive => state.addr() != 0,
-            Mode::Shared | Mode::WaitShared => state.addr() >= Self::MAX_SHARED_OWNERS,
-        }
-    }
-
-    // Checks if the thread can acquire the lock.
-    #[inline]
-    fn dry_run(&self, mode: Mode) -> (u8, *mut ()) {
-        let state = self.state.load(Acquire);
-        if ((state.addr() & WaitQueue::DATA_MASK) == 0)
-            || (mode == Mode::WaitShared && state.addr() < Self::MAX_SHARED_OWNERS)
-        {
-            (Self::ACQUIRED, state)
-        } else if state.addr() == Self::POISONED_STATE {
-            (Self::POISONED, state)
-        } else {
-            (Self::NOT_ACQUIRED, state)
+            Mode::Exclusive | Mode::WaitExclusive if state.addr() == 0 => (Self::ACQUIRED, state),
+            Mode::Shared | Mode::WaitShared if state.addr() < Self::MAX_SHARED_OWNERS => {
+                (Self::ACQUIRED, state)
+            }
+            _ => (Self::NOT_ACQUIRED, state),
         }
     }
 }

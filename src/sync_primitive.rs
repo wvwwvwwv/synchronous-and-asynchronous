@@ -1,4 +1,4 @@
-//! Define base operations for synchronization primitives.
+//! Defines base operations for synchronization primitives.
 
 use std::pin::{Pin, pin};
 use std::ptr::{null, without_provenance_mut};

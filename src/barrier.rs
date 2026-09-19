@@ -217,7 +217,7 @@ impl Barrier {
                         }
                         debug_assert!(count <= Self::MAX_TASKS);
 
-                        // Wake-up waiting tasks.
+                        // Wake up waiting tasks.
                         anchor_ptr = WaitQueue::to_anchor_ptr(
                             self.state.swap(without_provenance_mut(count), AcqRel),
                         );
