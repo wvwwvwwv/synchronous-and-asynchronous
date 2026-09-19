@@ -872,17 +872,18 @@ impl Lock {
     /// Resolves the supplied state into a locking result.
     #[inline]
     fn resolve_state(state: *mut (), mode: Mode) -> (u8, *mut ()) {
-        if state.addr() == Self::POISONED_STATE {
-            return (Self::POISONED, state);
-        } else if (state.addr() & WaitQueue::ADDR_MASK) != 0 {
-            return (Self::NOT_ACQUIRED, state);
-        }
         match mode {
             Mode::Exclusive | Mode::WaitExclusive if state.addr() == 0 => (Self::ACQUIRED, state),
             Mode::Shared | Mode::WaitShared if state.addr() < Self::MAX_SHARED_OWNERS => {
                 (Self::ACQUIRED, state)
             }
-            _ => (Self::NOT_ACQUIRED, state),
+            _ => {
+                if state.addr() == Self::POISONED_STATE {
+                    (Self::POISONED, state)
+                } else {
+                    (Self::NOT_ACQUIRED, state)
+                }
+            }
         }
     }
 }
