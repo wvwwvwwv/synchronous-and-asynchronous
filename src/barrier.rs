@@ -272,7 +272,7 @@ impl fmt::Debug for Barrier {
         let wait_queue_being_processed =
             state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG;
         let wait_queue_tail_addr = state.addr() & WaitQueue::ADDR_MASK;
-        f.debug_struct("WaitQueue")
+        f.debug_struct("Barrier")
             .field("state", &state)
             .field("counter", &counter)
             .field("wait_queue_being_processed", &wait_queue_being_processed)

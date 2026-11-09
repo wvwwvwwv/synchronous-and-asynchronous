@@ -71,6 +71,13 @@ fn future_size() {
     );
 }
 
+#[test]
+fn debug_names_match_primitive_types() {
+    assert!(format!("{:?}", Lock::default()).starts_with("Lock {"));
+    assert!(format!("{:?}", Barrier::with_count(1)).starts_with("Barrier {"));
+    assert!(format!("{:?}", Semaphore::default()).starts_with("Semaphore {"));
+}
+
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn lock_async() {
@@ -552,8 +559,8 @@ async fn lock_pager_wait_parallel() {
         if i % 4 == 0 {
             tasks.push(tokio::spawn(async move {
                 let mut pinned_pager = pin!(Pager::default());
-                for _ in 0..num_iters {
-                    let mode = if num_iters % 7 == 0 {
+                for j in 0..num_iters {
+                    let mode = if j % 7 == 0 {
                         lock::Mode::Exclusive
                     } else {
                         lock::Mode::Shared
@@ -911,6 +918,26 @@ fn gate_sync() {
     }
 }
 
+#[test]
+fn gate_reset() {
+    for state in [gate::State::Open, gate::State::Sealed] {
+        let gate = Gate::default();
+        if state == gate::State::Open {
+            gate.open();
+        } else {
+            gate.seal();
+        }
+        assert_eq!(gate.reset(), Some(state));
+        assert_eq!(gate.state(Relaxed), gate::State::Controlled);
+        assert_eq!(gate.reset(), None);
+        let mut pager = pin!(Pager::default());
+        assert!(gate.register_pager(&mut pager, true));
+        assert_eq!(pager.try_poll(), Err(gate::Error::NotReady));
+        assert_eq!(gate.permit(), Ok(1));
+        assert_eq!(pager.poll_sync(), Ok(gate::State::Controlled));
+    }
+}
+
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn gate_pager() {
@@ -1006,7 +1033,7 @@ fn pager_drop_implicit() {
 }
 
 #[test]
-fn pager_drop_explicit() {
+fn drop_pager() {
     let semaphore = Arc::new(Semaphore::default());
     assert!(semaphore.acquire_many_sync(Semaphore::MAX_PERMITS));
 
@@ -1022,6 +1049,38 @@ fn pager_drop_explicit() {
 
     assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
     assert!(thread.join().is_ok());
+}
+
+#[test]
+fn drop_completed_pager() {
+    let lock = Lock::default();
+    for mode in [lock::Mode::Exclusive, lock::Mode::Shared] {
+        let mut pager = pin!(Pager::default());
+        assert!(lock.register_pager(&mut pager, mode, true));
+    }
+    assert!(lock.is_free(Relaxed));
+
+    let semaphore = Semaphore::default();
+    {
+        let mut pager = pin!(Pager::default());
+        assert!(semaphore.register_pager(&mut pager, 9, true));
+    }
+    assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS);
+}
+
+#[test]
+fn drop_poisoned_pager() {
+    let lock = Lock::default();
+    {
+        assert!(lock.try_lock().is_ok());
+        let mut pager = pin!(Pager::default());
+        assert!(lock.register_pager(&mut pager, lock::Mode::Exclusive, true));
+        assert!(lock.poison_lock());
+        assert!(lock.clear_poison());
+        assert!(lock.try_lock().is_ok());
+    }
+    assert!(lock.is_locked(Relaxed));
+    assert!(lock.release_lock());
 }
 
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
@@ -1257,4 +1316,45 @@ async fn gate_chaos() {
     }
 
     assert!(check.load(Relaxed) <= granted.load(Relaxed));
+}
+
+#[cfg(feature = "lock_api")]
+#[test]
+fn poisoned_raw_lock() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use crate::{Mutex, RwLock, lock_async, read_async, write_async};
+
+    let mutex = Mutex::new(0);
+    unsafe {
+        assert!(mutex.raw().lock_sync());
+        assert!(mutex.raw().poison_lock());
+    }
+    assert!(catch_unwind(AssertUnwindSafe(|| mutex.lock())).is_err());
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            futures::executor::block_on(lock_async(&mutex))
+        }))
+        .is_err()
+    );
+
+    let rwlock = RwLock::new(0);
+    unsafe {
+        assert!(rwlock.raw().lock_sync());
+        assert!(rwlock.raw().poison_lock());
+    }
+    assert!(catch_unwind(AssertUnwindSafe(|| rwlock.read())).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| rwlock.write())).is_err());
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            futures::executor::block_on(read_async(&rwlock))
+        }))
+        .is_err()
+    );
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            futures::executor::block_on(write_async(&rwlock))
+        }))
+        .is_err()
+    );
 }

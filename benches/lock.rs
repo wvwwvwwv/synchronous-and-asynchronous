@@ -64,7 +64,7 @@ fn exclusive_unlock_sync_with(c: &mut Criterion) {
 }
 
 fn shared_shared_unlock_unlock(c: &mut Criterion) {
-    c.bench_function("Lock: share-shared-unlock-unlock", |b| {
+    c.bench_function("Lock: share-share-unlock-unlock", |b| {
         b.iter(|| {
             let lock = Lock::default();
             lock.share_sync();

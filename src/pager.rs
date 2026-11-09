@@ -11,8 +11,8 @@ use crate::wait_queue::{Entry, WaitQueue};
 /// Tasks holding a [`Pager`] can remotely acquire a desired resource.
 ///
 /// [`Pager`] contains a wait queue entry which forms an intrusive linked list. It is important that
-/// the [`Pager`] is not moved while it is registered in a synchronization primitive, otherwise it
-/// may lead to undefined behavior, therefore [`Pager`] does not implement [`Unpin`].
+/// the [`Pager`] is not moved while it is registered in a synchronization primitive; otherwise, it
+/// may lead to undefined behavior; therefore, [`Pager`] does not implement [`Unpin`].
 #[derive(Debug, Default)]
 pub struct Pager<'s, S: SyncResult> {
     /// The wait queue for the [`Pager`].

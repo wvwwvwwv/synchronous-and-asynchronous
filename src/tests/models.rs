@@ -207,6 +207,23 @@ fn gate_seal() {
 }
 
 #[test]
+fn drop_acquired_pager() {
+    loom::model(|| {
+        let semaphore = Arc::new(Semaphore::with_permits(0));
+        let thread = {
+            let mut pager = pin!(Pager::default());
+            assert!(semaphore.register_pager(&mut pager, 9, false));
+            let semaphore_clone = semaphore.clone();
+            spawn(move || {
+                assert!(semaphore_clone.release_many(Semaphore::MAX_PERMITS));
+            })
+        };
+        assert!(thread.join().is_ok());
+        assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS);
+    });
+}
+
+#[test]
 fn drop_future() {
     loom::model(|| {
         let semaphore = Arc::new(Semaphore::default());

@@ -1,5 +1,10 @@
 # Changelog
 
+5.6.3
+
+* Fix `Gate::reset` to restore the controlled state.
+* Fix pager cancellation cleanup after failed acquisition.
+
 5.6.2
 
 * More aggressive use of the wait queue.

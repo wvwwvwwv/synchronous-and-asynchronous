@@ -18,7 +18,7 @@ use crate::wait_queue::{Entry, WaitQueue};
 
 /// [`Lock`] is a low-level locking primitive for both synchronous and asynchronous operations.
 ///
-/// The locking semantics are similar to [`RwLock`](std::sync::RwLock), however, [`Lock`] only
+/// The locking semantics are similar to [`RwLock`](std::sync::RwLock); however, [`Lock`] only
 /// provides low-level locking and releasing methods, hence forcing the user to manage the scope of
 /// acquired locks and the resources to protect.
 #[derive(Default)]
@@ -315,7 +315,7 @@ impl Lock {
     ///
     /// # Errors
     ///
-    /// Returns a [`TryLockError`] if the lock is not free or poisoned.
+    /// Returns a [`TryLockError`] if the lock is not free or is poisoned.
     ///
     /// # Examples
     ///
@@ -898,7 +898,7 @@ impl fmt::Debug for Lock {
         let wait_queue_being_processed =
             state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG;
         let wait_queue_tail_addr = state.addr() & WaitQueue::ADDR_MASK;
-        f.debug_struct("WaitQueue")
+        f.debug_struct("Lock")
             .field("state", &state)
             .field("locked", &locked)
             .field("share_count", &share_count)

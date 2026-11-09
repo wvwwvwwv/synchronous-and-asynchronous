@@ -16,6 +16,10 @@ pub type Mutex<T> = lock_api::Mutex<Lock, T>;
 
 /// Acquires a mutex, asynchronously.
 ///
+/// # Panics
+///
+/// Panics if the underlying lock is poisoned.
+///
 /// # Examples
 ///
 /// ```
@@ -30,7 +34,7 @@ pub type Mutex<T> = lock_api::Mutex<Lock, T>;
 #[inline]
 pub async fn lock_async<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     unsafe {
-        mutex.raw().lock_async().await;
+        assert!(mutex.raw().lock_async().await, "lock is poisoned");
         mutex.make_guard_unchecked()
     }
 }
@@ -77,6 +81,10 @@ pub type RwLockReadGuard<'a, T> = lock_api::RwLockReadGuard<'a, Lock, T>;
 
 /// Locks the [`RwLock`] with shared read access, asynchronously.
 ///
+/// # Panics
+///
+/// Panics if the underlying lock is poisoned.
+///
 /// # Examples
 ///
 /// ```
@@ -91,7 +99,7 @@ pub type RwLockReadGuard<'a, T> = lock_api::RwLockReadGuard<'a, Lock, T>;
 #[inline]
 pub async fn read_async<T>(rwlock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     unsafe {
-        rwlock.raw().share_async().await;
+        assert!(rwlock.raw().share_async().await, "lock is poisoned");
         rwlock.make_read_guard_unchecked()
     }
 }
@@ -114,6 +122,10 @@ pub type RwLockWriteGuard<'a, T> = lock_api::RwLockWriteGuard<'a, Lock, T>;
 
 /// Locks the [`RwLock`] with exclusive write access, asynchronously.
 ///
+/// # Panics
+///
+/// Panics if the underlying lock is poisoned.
+///
 /// # Examples
 ///
 /// ```
@@ -128,7 +140,7 @@ pub type RwLockWriteGuard<'a, T> = lock_api::RwLockWriteGuard<'a, Lock, T>;
 #[inline]
 pub async fn write_async<T>(rwlock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     unsafe {
-        rwlock.raw().lock_async().await;
+        assert!(rwlock.raw().lock_async().await, "lock is poisoned");
         rwlock.make_write_guard_unchecked()
     }
 }
@@ -140,7 +152,7 @@ unsafe impl lock_api::RawMutex for Lock {
 
     #[inline]
     fn lock(&self) {
-        self.lock_sync();
+        assert!(self.lock_sync(), "lock is poisoned");
     }
 
     #[inline]
@@ -168,7 +180,7 @@ unsafe impl lock_api::RawRwLock for Lock {
 
     #[inline]
     fn lock_shared(&self) {
-        self.share_sync();
+        assert!(self.share_sync(), "lock is poisoned");
     }
 
     #[inline]
@@ -183,7 +195,7 @@ unsafe impl lock_api::RawRwLock for Lock {
 
     #[inline]
     fn lock_exclusive(&self) {
-        self.lock_sync();
+        assert!(self.lock_sync(), "lock is poisoned");
     }
 
     #[inline]

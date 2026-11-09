@@ -557,7 +557,7 @@ impl fmt::Debug for Semaphore {
         let wait_queue_being_processed =
             state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG;
         let wait_queue_tail_addr = state.addr() & WaitQueue::ADDR_MASK;
-        f.debug_struct("WaitQueue")
+        f.debug_struct("Semaphore")
             .field("state", &state)
             .field("available_permits", &available_permits)
             .field("wait_queue_being_processed", &wait_queue_being_processed)

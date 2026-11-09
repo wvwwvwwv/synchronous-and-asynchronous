@@ -351,13 +351,10 @@ pub(crate) trait SyncPrimitive: Sized {
         if need_completion {
             // The entry was removed by another thread, so it will be completed.
             let opcode = Entry::entry_ref(entry_ptr).opcode();
-            while !Entry::entry_ref(entry_ptr).result_finalized() {
-                WaitQueue::spin_until(
-                    || Entry::entry_ref(entry_ptr).result_finalized(),
-                    |finalized| *finalized,
-                );
+            let result = Entry::entry_ref(entry_ptr).acknowledge_result_sync();
+            if result == 0 {
+                this_ref.release_loop(this_ref.state().load(Acquire), opcode);
             }
-            this_ref.release_loop(state, opcode);
         }
     }
 }

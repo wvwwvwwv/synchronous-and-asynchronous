@@ -35,7 +35,7 @@ use crate::sync_primitive::SyncPrimitive;
 pub(crate) struct WaitQueue {
     /// Wait queue entry raw data.
     ///
-    /// The raw data is used to instantiate an anchor of the wait queue entry at a 128B aligned
+    /// The raw data is used to instantiate an anchor of the wait queue entry at a 128B-aligned
     /// memory address. The anchor contains an offset value that enables other threads to locate
     /// the [`WaitQueue`] and its [`Entry`].
     ///
@@ -571,13 +571,6 @@ impl Entry {
     #[inline]
     pub(crate) fn set_pollable(&self) {
         self.pollable.store(true, Release);
-    }
-
-    /// Returns `true` if the result has been finalized.
-    #[inline]
-    pub(crate) fn result_finalized(&self) -> bool {
-        let state = self.state.load(Acquire);
-        state & Self::RESULT_FINALIZED == Self::RESULT_FINALIZED
     }
 
     /// Gets the result once available, blocking the current thread until it is acknowledged.

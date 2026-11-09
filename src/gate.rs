@@ -135,6 +135,7 @@ impl Gate {
     /// gate.seal();
     ///
     /// assert_eq!(gate.reset(), Some(State::Sealed));
+    /// assert_eq!(gate.reset(), None);
     /// ```
     #[inline]
     pub fn reset(&self) -> Option<State> {
@@ -145,9 +146,7 @@ impl Gate {
                 None
             } else {
                 debug_assert_eq!(value.addr() & WaitQueue::ADDR_MASK, 0);
-                Some(
-                    value.map_addr(|addr| (addr & WaitQueue::ADDR_MASK) | u8::from(state) as usize),
-                )
+                Some(value.map_addr(|addr| addr & WaitQueue::ADDR_MASK))
             }
         }) {
             Ok(state) => Some(State::from(state.addr() & WaitQueue::DATA_MASK)),
@@ -249,7 +248,8 @@ impl Gate {
 
     /// Opens the [`Gate`] to allow any tasks to enter it.
     ///
-    /// Returns the number of tasks that were waiting to enter it.
+    /// Returns the previous state of the [`Gate`] and the number of tasks that were waiting to
+    /// enter it.
     ///
     /// # Examples
     ///
@@ -324,7 +324,7 @@ impl Gate {
     /// let b = async {
     ///     gate.permit();
     /// };
-    /// future::join(a, b);
+    /// futures::executor::block_on(future::join(a, b));
     /// ```
     #[inline]
     pub async fn enter_async(&self) -> Result<State, Error> {
@@ -407,7 +407,7 @@ impl Gate {
     /// let b = async {
     ///    gate.permit();
     /// };
-    /// future::join(a, b);
+    /// futures::executor::block_on(future::join(a, b));
     /// ```
     #[inline]
     pub async fn enter_async_with<F: FnOnce()>(&self, begin_wait: F) -> Result<State, Error> {
