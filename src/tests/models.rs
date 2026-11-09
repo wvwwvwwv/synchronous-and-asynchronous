@@ -1,11 +1,13 @@
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::task::{Context, Poll, Wake, Waker};
 
-use loom::sync::atomic::AtomicBool;
+use loom::sync::atomic::{AtomicBool, AtomicUsize};
 use loom::thread::{spawn, yield_now};
 
 use crate::gate;
+use crate::lock::Mode;
 use crate::{Barrier, Gate, Lock, Pager, Semaphore};
 
 #[test]
@@ -239,5 +241,71 @@ fn drop_future() {
 
         assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
         assert!(thread.join().is_ok());
+    });
+}
+
+#[test]
+fn replace_waker() {
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+
+    loom::model(|| {
+        let lock = Arc::new(Lock::default());
+        let published = Arc::new(AtomicBool::new(false));
+        assert!(lock.lock_sync());
+        let first = Arc::new(WakeCount::default());
+        let second = Arc::new(WakeCount::default());
+        let first_waker = Waker::from(first.clone());
+        let second_waker = Waker::from(second.clone());
+        let mut first_cx = Context::from_waker(&first_waker);
+        let mut second_cx = Context::from_waker(&second_waker);
+        let mut future = pin!(lock.lock_async());
+        assert!(future.as_mut().poll(&mut first_cx).is_pending());
+        assert!(future.as_mut().poll(&mut first_cx).is_pending());
+        let release = {
+            let lock = lock.clone();
+            let published = published.clone();
+            spawn(move || {
+                published.store(true, Relaxed);
+                assert!(lock.release_lock());
+            })
+        };
+        let acquired = future.as_mut().poll(&mut second_cx).is_ready();
+        release.join().unwrap();
+        if !acquired {
+            assert_eq!(future.as_mut().poll(&mut second_cx), Poll::Ready(true));
+        }
+        assert!(published.load(Relaxed));
+        assert!(first.0.load(Relaxed) + second.0.load(Relaxed) >= 1);
+        assert!(lock.release_lock());
+    });
+}
+
+#[test]
+fn cancel_oldest() {
+    loom::model(|| {
+        let lock = Arc::new(Lock::default());
+        assert!(lock.share_sync());
+        let mut writer = Box::pin(Pager::default());
+        let mut reader = Box::pin(Pager::default());
+        assert!(lock.register_pager(&mut writer.as_mut(), Mode::Exclusive, false));
+        assert!(lock.register_pager(&mut reader.as_mut(), Mode::Shared, false));
+        let release = {
+            let lock = lock.clone();
+            spawn(move || assert!(lock.release_share()))
+        };
+        drop(writer);
+        release.join().unwrap();
+        assert_eq!(reader.as_mut().try_poll(), Ok(true));
+        assert!(lock.release_share());
+        assert!(!lock.release_share());
     });
 }

@@ -119,18 +119,17 @@ pub(crate) trait SyncPrimitive: Sized {
                     state = new_state;
                     continue;
                 }
-                self.process_wait_queue(next_state);
+                self.process_wait_queue(next_state, null());
                 return true;
             }
         }
         false
     }
 
-    /// Processes the wait queue.
-    ///
     /// The tail entry of the wait queue is either reset or stays the same.
-    fn process_wait_queue(&self, mut state: *mut ()) {
-        let mut head_entry_ptr: *const Entry = null();
+    ///
+    /// Reuses a head found during cancellation while the queue is locked.
+    fn process_wait_queue(&self, mut state: *mut (), mut head_entry_ptr: *const Entry) {
         let mut unlocked = false;
         while !unlocked {
             debug_assert_eq!(
@@ -244,8 +243,8 @@ pub(crate) trait SyncPrimitive: Sized {
         &self,
         mut state: *mut (),
         entry_ptr_to_remove: *const Entry,
-    ) -> (*mut (), bool) {
-        let mut result = Ok((state, false));
+    ) -> (*mut (), bool, *const Entry) {
+        let mut result = Ok((state, false, null()));
 
         loop {
             debug_assert_eq!(
@@ -268,7 +267,12 @@ pub(crate) trait SyncPrimitive: Sized {
                         Entry::entry_ref(prev_entry_ptr).update_next_entry_anchor_ptr(
                             Entry::entry_ref(entry_ptr).next_entry_anchor_ptr(),
                         );
-                        Ok((state, true))
+                        let head_ptr = if next_entry_ptr.is_null() {
+                            prev_entry_ptr
+                        } else {
+                            null()
+                        };
+                        Ok((state, true, head_ptr))
                     } else if !next_entry_ptr.is_null() {
                         // The next entry becomes the new tail of the wait queue.
                         let new_tail_ptr = Entry::to_wait_queue_ptr(next_entry_ptr);
@@ -286,13 +290,13 @@ pub(crate) trait SyncPrimitive: Sized {
 
                         self.state()
                             .compare_exchange(state, next_state, AcqRel, Acquire)
-                            .map(|_| (next_state, true))
+                            .map(|_| (next_state, true, null()))
                     } else {
                         // Reset the wait queue and unlock.
                         let next_state = state.map_addr(|addr| addr & WaitQueue::DATA_MASK);
                         self.state()
                             .compare_exchange(state, next_state, AcqRel, Acquire)
-                            .map(|_| (next_state, true))
+                            .map(|_| (next_state, true, null()))
                     };
                     true
                 } else {
@@ -301,7 +305,7 @@ pub(crate) trait SyncPrimitive: Sized {
             });
 
             match result {
-                Ok((state, removed)) => return (state, removed),
+                Ok((state, removed, head)) => return (state, removed, head),
                 Err(new_state) => state = new_state,
             }
         }
@@ -333,13 +337,13 @@ pub(crate) trait SyncPrimitive: Sized {
             ) {
                 state = new_state;
             } else {
-                let (new_state, removed) = this_ref.remove_wait_queue_entry(
+                let (new_state, removed, head) = this_ref.remove_wait_queue_entry(
                     state.map_addr(|addr| addr | WaitQueue::LOCKED_FLAG),
                     entry_ptr,
                 );
                 if new_state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
                     // We need to process the wait queue if it is still locked.
-                    this_ref.process_wait_queue(new_state);
+                    this_ref.process_wait_queue(new_state, head);
                 }
                 if !removed {
                     need_completion = true;

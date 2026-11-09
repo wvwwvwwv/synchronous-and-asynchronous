@@ -704,17 +704,19 @@ impl Lock {
     /// ```
     #[inline]
     pub fn release_share(&self) -> bool {
-        let state = self.state.load(Relaxed);
-        if state.addr() != 0
-            && state.addr() <= Self::MAX_SHARED_OWNERS
-            && self
-                .state
-                .compare_exchange_weak(state, state.map_addr(|addr| addr - 1), Release, Relaxed)
-                .is_ok()
-        {
-            return true;
+        let mut state = self.state.load(Relaxed);
+        if state.addr() != 0 && state.addr() <= Self::MAX_SHARED_OWNERS {
+            match self.state.compare_exchange_weak(
+                state,
+                state.map_addr(|addr| addr - 1),
+                Release,
+                Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(new_state) => state = new_state,
+            }
         }
-        self.release_loop(self.state.load(Relaxed), Opcode::Shared)
+        self.release_loop(state, Opcode::Shared)
     }
 
     /// Tries to acquire an exclusive lock with spin-backoff.

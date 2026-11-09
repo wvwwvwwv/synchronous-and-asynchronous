@@ -634,7 +634,10 @@ impl Entry {
         }
 
         unsafe {
-            (*waker.get()).replace(cx.waker().clone());
+            match &mut *waker.get() {
+                Some(existing) => existing.clone_from(cx.waker()),
+                slot @ None => *slot = Some(cx.waker().clone()),
+            }
         }
         if (self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET) == Self::RESULT_SET {
             // The result has been set, so the waker will not be notified.
