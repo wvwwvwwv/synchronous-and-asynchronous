@@ -18,9 +18,9 @@ use crate::wait_queue::{Entry, WaitQueue};
 
 /// [`Lock`] is a low-level locking primitive for both synchronous and asynchronous operations.
 ///
-/// The locking semantics are similar to [`RwLock`](std::sync::RwLock); however, [`Lock`] only
-/// provides low-level locking and releasing methods, hence forcing the user to manage the scope of
-/// acquired locks and the resources to protect.
+/// The locking semantics are similar to those of [`RwLock`](std::sync::RwLock); however, [`Lock`]
+/// only provides low-level locking and releasing methods, hence forcing the user to manage the
+/// scope of acquired locks and the resources to protect.
 #[derive(Default)]
 pub struct Lock {
     /// [`Lock`] state.

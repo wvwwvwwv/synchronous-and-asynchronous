@@ -31,7 +31,7 @@
 
 5.4.10
 
-* Micro adjustment to lock waiting conditions.
+* Micro-adjustment to lock waiting conditions.
 
 5.4.7 - 5.4.9
 
@@ -71,7 +71,7 @@
 
 5.3.1
 
-* Micro optimization.
+* Micro-optimization.
 
 5.3.0
 
@@ -106,7 +106,7 @@
 
 * Remove `Pager::is_sync`.
 * All `Pager` methods need a pinned reference.
-* `Pager::poll*` methods return the result only once, and further calls without registering it will return an error.
+* `Pager::poll*` methods return the result only once, and further calls without re-registering the `Pager` will return an error.
 
 4.2.0
 

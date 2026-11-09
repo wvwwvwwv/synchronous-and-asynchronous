@@ -40,7 +40,7 @@ pub(crate) struct WaitQueue {
     /// the [`WaitQueue`] and its [`Entry`].
     ///
     /// An [`Entry`] is instantiated in either the first or second half of the raw data area, and
-    /// which one of the two is determined by the offset value in the anchor: one that does not
+    /// the half used is determined by the offset value in the anchor: the one that does not
     /// overlap with the anchor.
     #[cfg(not(feature = "loom"))]
     raw_data: UnsafeCell<[u64; 16]>,
@@ -123,7 +123,7 @@ impl WaitQueue {
     ) {
         let (anchor_ptr, offset) = self.anchor_ptr();
         let had_entry = unsafe {
-            // `0` represents the initial state, therefore take the complement of the offset.
+            // `0` represents the initial state; therefore, take the complement of the offset.
             if *anchor_ptr == 0 {
                 *anchor_ptr.cast_mut() = u64::MAX - u64::try_from(offset).unwrap_or(0);
                 false
@@ -238,7 +238,7 @@ impl WaitQueue {
             .map_addr(|addr| {
                 let anchor_addr = if addr % Self::VIRTUAL_ALIGNMENT == 0 {
                     // Perfectly aligned, so the anchor is at the start address, and the entry is at
-                    // 64th byte.
+                    // the 64th byte.
                     //
                     // `128: start/anchor | 192: entry`.
                     addr
@@ -261,7 +261,7 @@ impl WaitQueue {
         (anchor_ptr, offset)
     }
 
-    /// Spins a fixed amount of time until the condition is met.
+    /// Spins for a fixed amount of time until the condition is met.
     #[cold]
     #[inline(never)]
     pub(crate) fn spin_until<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(
@@ -304,7 +304,7 @@ impl Drop for WaitQueue {
             // The wait queue entry is pollable and the result is not consumed.
             //
             // The wait queue entry owner may acquire the resource or has already acquired it without
-            // knowing it, therefore the resource needs to be released.
+            // knowing it; therefore, the resource needs to be released.
             if (*entry_ptr).pollable.load(Acquire) {
                 ((*entry_ptr).drop_callback)(entry_ptr);
                 (*entry_ptr).pollable.store(false, Release);
@@ -475,7 +475,7 @@ impl Entry {
         }
     }
 
-    /// Sets the result to the entry.
+    /// Sets the result for the entry.
     #[inline]
     pub(crate) fn set_result(entry_ptr: *const Self, result: u8) {
         unsafe {
@@ -512,7 +512,7 @@ impl Entry {
 
                             // `std::thread::Thread` uses a platform-dependent `Mutex` that is one
                             // level lower than `std::sync::Mutex`, which does not contain any heap
-                            // allocation code, so, this should be infallible.
+                            // allocation code, so this should be infallible.
                             thread.unpark();
                         }
                     }
@@ -545,7 +545,7 @@ impl Entry {
                 continue;
             }
 
-            // Replace the thread by firstly clearing the flag.
+            // Replace the thread by clearing the flag first.
             if state & Self::WAKER_SET == Self::WAKER_SET
                 && self
                     .state

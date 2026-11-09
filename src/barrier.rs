@@ -191,14 +191,14 @@ impl Barrier {
         loop {
             let mut count = state.addr() & WaitQueue::DATA_MASK;
             if count == 0 {
-                // The counter cannot be decremented, therefore wait for the counter to be reset.
+                // The counter cannot be decremented; therefore, wait for the counter to be reset.
                 wait_queue.construct(self, Opcode::Barrier(true), is_sync);
                 if self.try_push_wait_queue_entry(pager.wait_queue(), state, |_| false) {
                     return Some(begin_wait);
                 }
                 state = self.state.load(Acquire);
             } else if count == 1 {
-                // This is the last task to reach the barrier, therefore we can reset the counter.
+                // This is the last task to reach the barrier; therefore, we can reset the counter.
                 match self
                     .state
                     .compare_exchange(state, null_mut(), Acquire, Acquire)
@@ -209,8 +209,8 @@ impl Barrier {
                             let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
                             Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {
                                 count += 1;
-                                // `0` means that all the tasks have reached the barrier, but it is
-                                // not the last one.
+                                // `0` means that all the tasks have reached the barrier, but this
+                                // task is not the last one.
                                 Entry::set_result(entry_ptr, 0);
                                 false
                             });

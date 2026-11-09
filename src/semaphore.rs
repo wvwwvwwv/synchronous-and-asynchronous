@@ -214,7 +214,7 @@ impl Semaphore {
 
     /// Gets a permit from the semaphore synchronously with a wait callback.
     ///
-    /// The callback is invoked when the task starts waiting for permits.
+    /// The callback is invoked when the task starts waiting for a permit.
     ///
     /// # Examples
     ///
@@ -407,7 +407,7 @@ impl Semaphore {
         self.try_acquire_internal(count).0
     }
 
-    /// Registers a [`Pager`] to allow it to get a permit remotely.
+    /// Registers a [`Pager`] to allow it to get permits remotely.
     ///
     /// `is_sync` indicates whether the [`Pager`] will be polled asynchronously (`false`) or
     /// synchronously (`true`).

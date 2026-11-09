@@ -200,7 +200,7 @@ impl Gate {
         }
     }
 
-    /// Rejects waiting tasks from entering the [`Gate`] if the [`Gate`] is in a
+    /// Rejects waiting tasks attempting to enter the [`Gate`] if the [`Gate`] is in a
     /// [`Controlled`](State::Controlled) state.
     ///
     /// Returns the number of rejected tasks.
@@ -308,7 +308,7 @@ impl Gate {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] if it failed to enter the [`Gate`].
+    /// Returns an [`Error`] if it fails to enter the [`Gate`].
     ///
     /// # Examples
     ///
@@ -345,7 +345,7 @@ impl Gate {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] if it failed to enter the [`Gate`].
+    /// Returns an [`Error`] if it fails to enter the [`Gate`].
     ///
     /// # Examples
     ///
@@ -390,7 +390,7 @@ impl Gate {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] if it failed to enter the [`Gate`].
+    /// Returns an [`Error`] if it fails to enter the [`Gate`].
     ///
     /// # Examples
     ///
@@ -426,7 +426,7 @@ impl Gate {
     ///
     /// # Errors
     ///
-    /// Returns an [`Error`] if it failed to enter the [`Gate`].
+    /// Returns an [`Error`] if it fails to enter the [`Gate`].
     ///
     /// # Examples
     ///

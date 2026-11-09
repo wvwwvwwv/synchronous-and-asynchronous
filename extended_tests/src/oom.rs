@@ -15,7 +15,7 @@ struct OOMAllocator;
 
 unsafe impl GlobalAlloc for OOMAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // This does not work nicely in the release mode.
+        // This does not work nicely in release mode.
         panic_if(|| rand::random::<u32>().is_multiple_of(2 + PANIC_COUNT.load(Relaxed)));
         unsafe { System.alloc(layout) }
     }
