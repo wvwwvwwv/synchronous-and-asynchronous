@@ -2,7 +2,7 @@
 name = "saa"
 description = "Word-sized low-level synchronization primitives providing both asynchronous and synchronous interfaces."
 documentation = "https://docs.rs/saa"
-version = "5.6.3"
+version = "5.6.4"
 authors = ["wvwwvwwv <wvwwvwwv@proton.me>"]
 edition = "2024"
 rust-version = "1.85.0"
@@ -25,7 +25,7 @@ loom = ["dep:loom"]
 [dev-dependencies]
 criterion = { version = "0.8", features = ["async_futures"] }
 futures = "0.3"
-tokio = { version = "1.52", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
 
 [[bench]]
 name = "lock"

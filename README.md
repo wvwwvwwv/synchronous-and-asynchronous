@@ -15,7 +15,7 @@ Word-sized low-level synchronization primitives providing both asynchronous and 
 
 ## Lock
 
-`saa::Lock` is a low-level shared-exclusive lock providing both asynchronous and synchronous interfaces. Synchronous locking methods such as `lock_sync` and `share_sync` can be used simultaneously with their asynchronous counterparts `lock_async` and `share_async`. `saa::Lock` implements an allocation-free fair wait queue shared between both synchronous and asynchronous methods.
+`saa::Lock` is a low-level shared-exclusive lock providing both asynchronous and synchronous interfaces. Synchronous locking methods such as `lock_sync` and `share_sync` can be used simultaneously with their asynchronous counterparts `lock_async` and `share_async`. `saa::Lock` implements an allocation-free fair wait queue shared between both synchronous and asynchronous methods. `try_lock`, `try_share`, and the `WaitExclusive`/`WaitShared` pager modes can bypass fair queuing.
 
 ```rust
 use saa::{Lock, TryLockError};
@@ -39,12 +39,12 @@ assert!(lock.poison_lock());
 assert!(!lock.lock_sync());
 assert!(lock.clear_poison());
 
-async {
+futures::executor::block_on(async {
     assert!(lock.share_async().await);
     assert!(lock.release_share());
     assert!(lock.lock_async().await);
     assert!(lock.release_lock());
-};
+});
 ```
 
 ### [`lock_api`](https://crates.io/crates/lock_api) support
@@ -75,7 +75,7 @@ fn example() {
     assert_eq!(*read_guard, 1);
     drop(read_guard);
 
-    async {
+    futures::executor::block_on(async {
         let mutex_guard = lock_async(&mutex).await;
         assert_eq!(*mutex_guard, 1);
         drop(mutex_guard);
@@ -87,13 +87,16 @@ fn example() {
         let read_guard = read_async(&rwlock).await;
         assert_eq!(*read_guard, 2);
         drop(read_guard);
-    };
+    });
 }
+
+#[cfg(all(feature = "lock_api", not(feature = "loom")))]
+example();
 ```
 
 ## Barrier
 
-`saa::Barrier` is a synchronization primitive that enables multiple tasks to start execution at the same time.
+`saa::Barrier` waits until a specified number of tasks or threads have arrived before releasing them. It can be reused; release does not guarantee simultaneous execution. A count of zero never completes a wait.
 
 ```rust
 use std::sync::Arc;
@@ -143,10 +146,10 @@ assert!(semaphore.release());
 assert!(!semaphore.release_many(Semaphore::MAX_PERMITS));
 assert!(semaphore.release_many(Semaphore::MAX_PERMITS - 1));
 
-async {
+futures::executor::block_on(async {
     semaphore.acquire_async().await;
     assert!(semaphore.release());
-};
+});
 ```
 
 ## Gate
@@ -185,7 +188,7 @@ for thread in threads {
 
 ## Pager
 
-`saa::Pager` enables waiting for a resource to become available from anywhere in the program.
+`saa::Pager` enables waiting for a resource to become available from anywhere in the program. Polling consumes a ready result; re-register before polling again. Dropping a registered pager cancels its request and releases any unacknowledged acquisition. After acknowledging a lock or semaphore acquisition, release the resource explicitly.
 
 ```rust
 use std::pin::pin;

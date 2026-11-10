@@ -87,7 +87,7 @@ impl Semaphore {
         }
     }
 
-    /// Returns `true` if the semaphore is currently open.
+    /// Returns `true` if at least one permit is available.
     ///
     /// # Examples
     ///
@@ -107,7 +107,9 @@ impl Semaphore {
         (state.addr() & WaitQueue::DATA_MASK) != Self::MAX_PERMITS
     }
 
-    /// Returns `true` if the semaphore is currently closed.
+    /// Returns `true` if no permits are available.
+    ///
+    /// This is not a permanent shutdown: releasing permits opens the semaphore again.
     ///
     /// # Examples
     ///
@@ -160,10 +162,10 @@ impl Semaphore {
     ///
     /// let semaphore = Semaphore::default();
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     semaphore.acquire_async().await;
     ///     assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS - 1);
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn acquire_async(&self) {
@@ -200,12 +202,12 @@ impl Semaphore {
     ///
     /// let semaphore = Semaphore::default();
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     let mut wait = false;
     ///     semaphore.acquire_async_with(|| { wait = true; }).await;
     ///     assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS - 1);
     ///     assert!(!wait);
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn acquire_async_with<F: FnOnce()>(&self, begin_wait: F) {
@@ -265,10 +267,10 @@ impl Semaphore {
     ///
     /// let semaphore = Semaphore::default();
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     assert!(semaphore.acquire_many_async(11).await);
     ///     assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS - 11);
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn acquire_many_async(&self, count: usize) -> bool {
@@ -308,12 +310,12 @@ impl Semaphore {
     ///
     /// let semaphore = Semaphore::default();
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     let mut wait = false;
     ///     assert!(semaphore.acquire_many_async_with(2, || { wait = true; }).await);
     ///     assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS - 2);
     ///     assert!(!wait);
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn acquire_many_async_with<F: FnOnce()>(&self, count: usize, begin_wait: F) -> bool {
@@ -384,7 +386,8 @@ impl Semaphore {
 
     /// Tries to get multiple permits from the semaphore.
     ///
-    /// Returns `false` if no permits are available.
+    /// Returns `false` if fewer than `count` permits are available, the count exceeds
+    /// [`Self::MAX_PERMITS`], or tasks are queued ahead of this request.
     ///
     /// # Examples
     ///

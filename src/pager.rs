@@ -10,6 +10,11 @@ use crate::wait_queue::{Entry, WaitQueue};
 
 /// Tasks holding a [`Pager`] can remotely acquire a desired resource.
 ///
+/// Successful polling consumes the result; register the pager again before polling for another
+/// result. Dropping a registered pager cancels the pending request and releases any unacknowledged
+/// acquisition. After polling successfully acquires a [`Lock`](crate::Lock) or
+/// [`Semaphore`](crate::Semaphore) resource, the caller must release it explicitly.
+///
 /// [`Pager`] contains a wait queue entry which forms an intrusive linked list. It is important that
 /// the [`Pager`] is not moved while it is registered in a synchronization primitive; otherwise, it
 /// may lead to undefined behavior; therefore, [`Pager`] does not implement [`Unpin`].
@@ -71,6 +76,8 @@ impl<'s, S: SyncResult> Pager<'s, S> {
 
     /// Waits for the desired resource to become available asynchronously.
     ///
+    /// A ready result is consumed; further polling returns a registration error until re-registered.
+    ///
     /// # Examples
     ///
     /// ```
@@ -87,9 +94,9 @@ impl<'s, S: SyncResult> Pager<'s, S> {
     ///
     /// assert_eq!(gate.open().1, 1);
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     assert_eq!(pinned_pager.poll_async().await, Ok(State::Open));
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn poll_async(self: &mut Pin<&mut Pager<'s, S>>) -> S::Result {
@@ -104,6 +111,8 @@ impl<'s, S: SyncResult> Pager<'s, S> {
     }
 
     /// Waits for the desired resource to become available synchronously.
+    ///
+    /// A ready result is consumed; further polling returns a registration error until re-registered.
     ///
     /// # Examples
     ///
@@ -136,6 +145,8 @@ impl<'s, S: SyncResult> Pager<'s, S> {
     }
 
     /// Tries to get the result.
+    ///
+    /// A ready result is consumed; further polling returns a registration error until re-registered.
     ///
     /// # Examples
     ///

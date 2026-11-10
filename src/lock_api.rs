@@ -27,9 +27,9 @@ pub type Mutex<T> = lock_api::Mutex<Lock, T>;
 ///
 /// let mutex: Mutex<usize> = Mutex::new(0);
 ///
-/// async {
+/// futures::executor::block_on(async {
 ///     let mut guard: MutexGuard<usize> = lock_async(&mutex).await;
-/// };
+/// });
 /// ```
 #[inline]
 pub async fn lock_async<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -92,9 +92,9 @@ pub type RwLockReadGuard<'a, T> = lock_api::RwLockReadGuard<'a, Lock, T>;
 ///
 /// let rwlock: RwLock<usize> = RwLock::new(0);
 ///
-/// async {
+/// futures::executor::block_on(async {
 ///     let guard: RwLockReadGuard<usize> = read_async(&rwlock).await;
-/// };
+/// });
 /// ```
 #[inline]
 pub async fn read_async<T>(rwlock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -133,9 +133,9 @@ pub type RwLockWriteGuard<'a, T> = lock_api::RwLockWriteGuard<'a, Lock, T>;
 ///
 /// let rwlock: RwLock<usize> = RwLock::new(0);
 ///
-/// async {
+/// futures::executor::block_on(async {
 ///     let guard: RwLockWriteGuard<usize> = write_async(&rwlock).await;
-/// };
+/// });
 /// ```
 #[inline]
 pub async fn write_async<T>(rwlock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {

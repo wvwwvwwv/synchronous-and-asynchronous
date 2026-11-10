@@ -193,11 +193,11 @@ impl Lock {
     ///
     /// let lock = Lock::default();
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     lock.lock_async().await;
     ///     assert!(lock.is_locked(Relaxed));
     ///     assert!(!lock.is_shared(Relaxed))
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn lock_async(&self) -> bool {
@@ -239,11 +239,11 @@ impl Lock {
     ///
     /// let lock = Lock::default();
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     lock.lock_async().await;
     ///     assert!(lock.is_locked(Relaxed));
     ///     assert!(!lock.is_shared(Relaxed))
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn lock_async_with<F: FnOnce()>(&self, begin_wait: F) -> bool {
@@ -355,11 +355,11 @@ impl Lock {
     ///
     /// let lock = Lock::default();
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     lock.share_async().await;
     ///     assert!(!lock.is_locked(Relaxed));
     ///     assert!(lock.is_shared(Relaxed))
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn share_async(&self) -> bool {
@@ -401,11 +401,11 @@ impl Lock {
     ///
     /// let lock = Lock::default();
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     lock.share_async().await;
     ///     assert!(!lock.is_locked(Relaxed));
     ///     assert!(lock.is_shared(Relaxed))
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn share_async_with<F: FnOnce()>(&self, begin_wait: F) -> bool {
@@ -852,8 +852,7 @@ impl Lock {
             ) {
                 Ok(prev_state) => {
                     // A possible data race where the lock is poisoned while another task is still
-                    // processing the wait queue is prevented by the wait queue processing logic;
-                    // `models.rs` proves this.
+                    // processing the wait queue is prevented by the wait queue processing logic.
                     debug_assert_eq!(prev_state.addr() & WaitQueue::LOCKED_FLAG, 0);
                     let anchor_ptr = WaitQueue::to_anchor_ptr(prev_state);
                     if !anchor_ptr.is_null() {

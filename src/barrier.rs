@@ -1,5 +1,4 @@
-//! [`Barrier`] is a synchronization primitive that enables multiple tasks to start execution at the
-//! same time.
+//! [`Barrier`] waits until a specified number of tasks or threads have arrived before releasing them.
 
 #![deny(unsafe_code)]
 
@@ -19,8 +18,10 @@ use crate::pager::{self, SyncResult};
 use crate::sync_primitive::SyncPrimitive;
 use crate::wait_queue::{Entry, WaitQueue};
 
-/// [`Barrier`] is a synchronization primitive that enables multiple tasks to start execution at the
-/// same time.
+/// [`Barrier`] waits until a specified number of tasks or threads have arrived before releasing them.
+///
+/// The barrier can be reused for successive rounds. Release does not guarantee simultaneous
+/// execution. A barrier with a count of zero never completes a wait.
 pub struct Barrier {
     /// [`Barrier`] state.
     state: AtomicPtr<()>,
@@ -52,7 +53,7 @@ impl Barrier {
         }
     }
 
-    /// Returns the current count of tasks to block.
+    /// Returns the number of arrivals still needed in the current round.
     ///
     /// # Examples
     ///
@@ -81,9 +82,9 @@ impl Barrier {
     ///
     /// let barrier = Barrier::with_count(1);
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     assert!(barrier.wait_async().await);
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn wait_async(&self) -> bool {
@@ -102,11 +103,11 @@ impl Barrier {
     ///
     /// let barrier = Barrier::with_count(1);
     ///
-    /// async {
+    /// futures::executor::block_on(async {
     ///     let mut wait = false;
     ///     assert!(barrier.wait_async_with(|| { wait = true; }).await);
     ///     assert!(!wait);
-    /// };
+    /// });
     /// ```
     #[inline]
     pub async fn wait_async_with<F: FnOnce()>(&self, mut begin_wait: F) -> bool {
