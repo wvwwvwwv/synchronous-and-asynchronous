@@ -313,18 +313,24 @@ impl Gate {
     /// # Examples
     ///
     /// ```
-    /// use futures::future;
+    /// use std::pin::pin;
+    ///
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
+    ///
+    /// use saa::gate::State;
     /// use saa::Gate;
     ///
     /// let gate = Gate::default();
     ///
-    /// let a = async {
-    ///     assert!(gate.enter_async().await.is_ok());
-    /// };
-    /// let b = async {
-    ///     gate.permit();
-    /// };
-    /// futures::executor::block_on(future::join(a, b));
+    /// block_on(async {
+    ///     let mut enter = pin!(gate.enter_async());
+    ///     assert!(poll!(enter.as_mut()).is_pending());
+    ///     let (result, permitted) = join(enter, async { gate.permit() }).await;
+    ///     assert_eq!(permitted, Ok(1));
+    ///     assert_eq!(result, Ok(State::Controlled));
+    /// });
     /// ```
     #[inline]
     pub async fn enter_async(&self) -> Result<State, Error> {
@@ -395,19 +401,28 @@ impl Gate {
     /// # Examples
     ///
     /// ```
-    /// use futures::future;
+    /// use std::cell::Cell;
+    /// use std::pin::pin;
+    ///
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
+    ///
+    /// use saa::gate::State;
     /// use saa::Gate;
     ///
     /// let gate = Gate::default();
+    /// let waits = Cell::new(0);
     ///
-    /// let a = async {
-    ///     let mut wait = false;
-    ///     assert!(gate.enter_async_with(|| wait = true).await.is_ok());
-    /// };
-    /// let b = async {
-    ///    gate.permit();
-    /// };
-    /// futures::executor::block_on(future::join(a, b));
+    /// block_on(async {
+    ///     let mut enter = pin!(gate.enter_async_with(|| waits.set(waits.get() + 1)));
+    ///     assert!(poll!(enter.as_mut()).is_pending());
+    ///     assert_eq!(waits.get(), 1);
+    ///     let (result, permitted) = join(enter, async { gate.permit() }).await;
+    ///     assert_eq!(permitted, Ok(1));
+    ///     assert_eq!(result, Ok(State::Controlled));
+    /// });
+    /// assert_eq!(waits.get(), 1);
     /// ```
     #[inline]
     pub async fn enter_async_with<F: FnOnce()>(&self, begin_wait: F) -> Result<State, Error> {

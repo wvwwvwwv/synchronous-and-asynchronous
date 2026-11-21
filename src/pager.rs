@@ -83,20 +83,25 @@ impl<'s, S: SyncResult> Pager<'s, S> {
     /// ```
     /// use std::pin::pin;
     ///
-    /// use saa::{Gate, Pager};
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
+    ///
     /// use saa::gate::State;
+    /// use saa::{Gate, Pager};
     ///
     /// let gate = Gate::default();
-    ///
     /// let mut pinned_pager = pin!(Pager::default());
-    ///
     /// assert!(gate.register_pager(&mut pinned_pager, false));
     ///
-    /// assert_eq!(gate.open().1, 1);
-    ///
-    /// futures::executor::block_on(async {
-    ///     assert_eq!(pinned_pager.poll_async().await, Ok(State::Open));
+    /// block_on(async {
+    ///     let mut result = pin!(pinned_pager.poll_async());
+    ///     assert!(poll!(result.as_mut()).is_pending());
+    ///     let (result, (_, released)) = join(result, async { gate.open() }).await;
+    ///     assert_eq!(released, 1);
+    ///     assert_eq!(result, Ok(State::Open));
     /// });
+    /// assert!(!pinned_pager.is_registered());
     /// ```
     #[inline]
     pub async fn poll_async(self: &mut Pin<&mut Pager<'s, S>>) -> S::Result {

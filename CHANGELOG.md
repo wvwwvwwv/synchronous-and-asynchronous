@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.5
+
+* Minor doc updates.
+
 ## 5.6.4
 
 * Minor doc updates.

@@ -23,13 +23,26 @@ pub type Mutex<T> = lock_api::Mutex<Lock, T>;
 /// # Examples
 ///
 /// ```
-/// use saa::{Mutex, MutexGuard, lock_async};
+/// use std::pin::pin;
+///
+/// use futures::executor::block_on;
+/// use futures::future::join;
+/// use futures::poll;
+///
+/// use saa::{Mutex, lock_async};
 ///
 /// let mutex: Mutex<usize> = Mutex::new(0);
+/// let mut guard = mutex.lock();
+/// *guard = 1;
 ///
-/// futures::executor::block_on(async {
-///     let mut guard: MutexGuard<usize> = lock_async(&mutex).await;
+/// block_on(async {
+///     let mut acquire = pin!(lock_async(&mutex));
+///     assert!(poll!(acquire.as_mut()).is_pending());
+///     let (mut acquired, ()) = join(acquire, async move { drop(guard); }).await;
+///     assert_eq!(*acquired, 1);
+///     *acquired += 1;
 /// });
+/// assert_eq!(*mutex.try_lock().unwrap(), 2);
 /// ```
 #[inline]
 pub async fn lock_async<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -88,13 +101,25 @@ pub type RwLockReadGuard<'a, T> = lock_api::RwLockReadGuard<'a, Lock, T>;
 /// # Examples
 ///
 /// ```
-/// use saa::{RwLock, RwLockReadGuard, read_async};
+/// use std::pin::pin;
+///
+/// use futures::executor::block_on;
+/// use futures::future::join;
+/// use futures::poll;
+///
+/// use saa::{RwLock, read_async};
 ///
 /// let rwlock: RwLock<usize> = RwLock::new(0);
+/// let mut guard = rwlock.write();
+/// *guard = 1;
 ///
-/// futures::executor::block_on(async {
-///     let guard: RwLockReadGuard<usize> = read_async(&rwlock).await;
+/// block_on(async {
+///     let mut acquire = pin!(read_async(&rwlock));
+///     assert!(poll!(acquire.as_mut()).is_pending());
+///     let (acquired, ()) = join(acquire, async move { drop(guard); }).await;
+///     assert_eq!(*acquired, 1);
 /// });
+/// assert!(rwlock.try_write().is_some());
 /// ```
 #[inline]
 pub async fn read_async<T>(rwlock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -129,13 +154,25 @@ pub type RwLockWriteGuard<'a, T> = lock_api::RwLockWriteGuard<'a, Lock, T>;
 /// # Examples
 ///
 /// ```
-/// use saa::{RwLock, RwLockWriteGuard, write_async};
+/// use std::pin::pin;
 ///
-/// let rwlock: RwLock<usize> = RwLock::new(0);
+/// use futures::executor::block_on;
+/// use futures::future::join;
+/// use futures::poll;
 ///
-/// futures::executor::block_on(async {
-///     let guard: RwLockWriteGuard<usize> = write_async(&rwlock).await;
+/// use saa::{RwLock, write_async};
+///
+/// let rwlock: RwLock<usize> = RwLock::new(1);
+/// let guard = rwlock.read();
+///
+/// block_on(async {
+///     let mut acquire = pin!(write_async(&rwlock));
+///     assert!(poll!(acquire.as_mut()).is_pending());
+///     let (mut acquired, ()) = join(acquire, async move { drop(guard); }).await;
+///     assert_eq!(*acquired, 1);
+///     *acquired += 1;
 /// });
+/// assert_eq!(*rwlock.try_read().unwrap(), 2);
 /// ```
 #[inline]
 pub async fn write_async<T>(rwlock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {

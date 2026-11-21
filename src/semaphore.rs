@@ -68,8 +68,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::with_permits(11);
     ///
@@ -92,8 +93,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::default();
     /// assert!(semaphore.is_open(Relaxed));
@@ -114,8 +116,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::default();
     /// assert!(!semaphore.is_closed(Relaxed));
@@ -138,8 +141,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::default();
     /// assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS);
@@ -157,14 +161,24 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
+    /// use std::pin::pin;
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
-    /// let semaphore = Semaphore::default();
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
     ///
-    /// futures::executor::block_on(async {
-    ///     semaphore.acquire_async().await;
-    ///     assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS - 1);
+    /// use saa::Semaphore;
+    ///
+    /// let semaphore = Semaphore::with_permits(0);
+    ///
+    /// block_on(async {
+    ///     let mut acquire = pin!(semaphore.acquire_async());
+    ///     assert!(poll!(acquire.as_mut()).is_pending());
+    ///     let ((), released) = join(acquire, async { semaphore.release() }).await;
+    ///     assert!(released);
+    ///     assert_eq!(semaphore.available_permits(Relaxed), 0);
+    ///     assert!(semaphore.release());
     /// });
     /// ```
     #[inline]
@@ -177,8 +191,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::default();
     ///
@@ -197,17 +212,29 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
+    /// use std::cell::Cell;
+    /// use std::pin::pin;
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
-    /// let semaphore = Semaphore::default();
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
     ///
-    /// futures::executor::block_on(async {
-    ///     let mut wait = false;
-    ///     semaphore.acquire_async_with(|| { wait = true; }).await;
-    ///     assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS - 1);
-    ///     assert!(!wait);
+    /// use saa::Semaphore;
+    ///
+    /// let semaphore = Semaphore::with_permits(0);
+    /// let waits = Cell::new(0);
+    ///
+    /// block_on(async {
+    ///     let mut acquire = pin!(semaphore.acquire_async_with(|| waits.set(waits.get() + 1)));
+    ///     assert!(poll!(acquire.as_mut()).is_pending());
+    ///     assert_eq!(waits.get(), 1);
+    ///     let ((), released) = join(acquire, async { semaphore.release() }).await;
+    ///     assert!(released);
+    ///     assert_eq!(semaphore.available_permits(Relaxed), 0);
+    ///     assert!(semaphore.release());
     /// });
+    /// assert_eq!(waits.get(), 1);
     /// ```
     #[inline]
     pub async fn acquire_async_with<F: FnOnce()>(&self, begin_wait: F) {
@@ -221,8 +248,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::default();
     ///
@@ -262,14 +290,25 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
+    /// use std::pin::pin;
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
-    /// let semaphore = Semaphore::default();
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
     ///
-    /// futures::executor::block_on(async {
-    ///     assert!(semaphore.acquire_many_async(11).await);
-    ///     assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS - 11);
+    /// use saa::Semaphore;
+    ///
+    /// let semaphore = Semaphore::with_permits(0);
+    ///
+    /// block_on(async {
+    ///     let mut acquire = pin!(semaphore.acquire_many_async(11));
+    ///     assert!(poll!(acquire.as_mut()).is_pending());
+    ///     let (acquired, released) = join(acquire, async { semaphore.release_many(11) }).await;
+    ///     assert!(acquired);
+    ///     assert!(released);
+    ///     assert_eq!(semaphore.available_permits(Relaxed), 0);
+    ///     assert!(semaphore.release_many(11));
     /// });
     /// ```
     #[inline]
@@ -284,8 +323,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::default();
     ///
@@ -305,17 +345,30 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
+    /// use std::cell::Cell;
+    /// use std::pin::pin;
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
-    /// let semaphore = Semaphore::default();
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
     ///
-    /// futures::executor::block_on(async {
-    ///     let mut wait = false;
-    ///     assert!(semaphore.acquire_many_async_with(2, || { wait = true; }).await);
-    ///     assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS - 2);
-    ///     assert!(!wait);
+    /// use saa::Semaphore;
+    ///
+    /// let semaphore = Semaphore::with_permits(0);
+    /// let waits = Cell::new(0);
+    ///
+    /// block_on(async {
+    ///     let mut acquire = pin!(semaphore.acquire_many_async_with(2, || waits.set(waits.get() + 1)));
+    ///     assert!(poll!(acquire.as_mut()).is_pending());
+    ///     assert_eq!(waits.get(), 1);
+    ///     let (acquired, released) = join(acquire, async { semaphore.release_many(2) }).await;
+    ///     assert!(acquired);
+    ///     assert!(released);
+    ///     assert_eq!(semaphore.available_permits(Relaxed), 0);
+    ///     assert!(semaphore.release_many(2));
     /// });
+    /// assert_eq!(waits.get(), 1);
     /// ```
     #[inline]
     pub async fn acquire_many_async_with<F: FnOnce()>(&self, count: usize, begin_wait: F) -> bool {
@@ -350,8 +403,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::default();
     ///
@@ -472,8 +526,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::default();
     ///
@@ -501,8 +556,9 @@ impl Semaphore {
     /// # Examples
     ///
     /// ```
-    /// use saa::Semaphore;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Semaphore;
     ///
     /// let semaphore = Semaphore::default();
     ///

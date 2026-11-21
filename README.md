@@ -18,6 +18,12 @@ Word-sized low-level synchronization primitives providing both asynchronous and 
 `saa::Lock` is a low-level shared-exclusive lock providing both asynchronous and synchronous interfaces. Synchronous locking methods such as `lock_sync` and `share_sync` can be used simultaneously with their asynchronous counterparts `lock_async` and `share_async`. `saa::Lock` implements an allocation-free fair wait queue shared between both synchronous and asynchronous methods. `try_lock`, `try_share`, and the `WaitExclusive`/`WaitShared` pager modes can bypass fair queuing.
 
 ```rust
+use std::pin::pin;
+
+use futures::executor::block_on;
+use futures::future::join;
+use futures::poll;
+
 use saa::{Lock, TryLockError};
 
 // At most `62` concurrent shared owners are allowed.
@@ -39,10 +45,21 @@ assert!(lock.poison_lock());
 assert!(!lock.lock_sync());
 assert!(lock.clear_poison());
 
-futures::executor::block_on(async {
-    assert!(lock.share_async().await);
+block_on(async {
+    assert!(lock.lock_sync());
+    let mut share = pin!(lock.share_async());
+    assert!(poll!(share.as_mut()).is_pending());
+    let (acquired, released) = join(share, async { lock.release_lock() }).await;
+    assert!(acquired);
+    assert!(released);
     assert!(lock.release_share());
-    assert!(lock.lock_async().await);
+
+    assert!(lock.lock_sync());
+    let mut acquire = pin!(lock.lock_async());
+    assert!(poll!(acquire.as_mut()).is_pending());
+    let (acquired, released) = join(acquire, async { lock.release_lock() }).await;
+    assert!(acquired);
+    assert!(released);
     assert!(lock.release_lock());
 });
 ```
@@ -52,6 +69,16 @@ futures::executor::block_on(async {
 The `lock_api` feature is automatically disabled when the `loom` feature is enabled since `loom` atomic types cannot be instantiated in const contexts.
 
 ```rust
+#[cfg(all(feature = "lock_api", not(feature = "loom")))]
+use std::pin::pin;
+
+#[cfg(all(feature = "lock_api", not(feature = "loom")))]
+use futures::executor::block_on;
+#[cfg(all(feature = "lock_api", not(feature = "loom")))]
+use futures::future::join;
+#[cfg(all(feature = "lock_api", not(feature = "loom")))]
+use futures::poll;
+
 #[cfg(all(feature = "lock_api", not(feature = "loom")))]
 use saa::{Mutex, RwLock, lock_async, read_async, write_async};
 
@@ -75,16 +102,26 @@ fn example() {
     assert_eq!(*read_guard, 1);
     drop(read_guard);
 
-    futures::executor::block_on(async {
-        let mutex_guard = lock_async(&mutex).await;
+    block_on(async {
+        let guard = mutex.lock();
+        let mut acquire = pin!(lock_async(&mutex));
+        assert!(poll!(acquire.as_mut()).is_pending());
+        let (mutex_guard, ()) = join(acquire, async move { drop(guard); }).await;
         assert_eq!(*mutex_guard, 1);
         drop(mutex_guard);
 
-        let mut write_guard = write_async(&rwlock).await;
+        let guard = rwlock.read();
+        let mut acquire = pin!(write_async(&rwlock));
+        assert!(poll!(acquire.as_mut()).is_pending());
+        let (mut write_guard, ()) = join(acquire, async move { drop(guard); }).await;
+        assert_eq!(*write_guard, 1);
         *write_guard += 1;
         drop(write_guard);
 
-        let read_guard = read_async(&rwlock).await;
+        let guard = rwlock.write();
+        let mut acquire = pin!(read_async(&rwlock));
+        assert!(poll!(acquire.as_mut()).is_pending());
+        let (read_guard, ()) = join(acquire, async move { drop(guard); }).await;
         assert_eq!(*read_guard, 2);
         drop(read_guard);
     });
@@ -130,6 +167,12 @@ for thread in threads {
 `saa::Semaphore` is a synchronization primitive that allows a fixed number of tasks or threads to concurrently access a resource.
 
 ```rust
+use std::pin::pin;
+
+use futures::executor::block_on;
+use futures::future::join;
+use futures::poll;
+
 use saa::Semaphore;
 
 // At most `63` tasks or threads can hold permits concurrently.
@@ -146,9 +189,13 @@ assert!(semaphore.release());
 assert!(!semaphore.release_many(Semaphore::MAX_PERMITS));
 assert!(semaphore.release_many(Semaphore::MAX_PERMITS - 1));
 
-futures::executor::block_on(async {
-    semaphore.acquire_async().await;
-    assert!(semaphore.release());
+block_on(async {
+    assert!(semaphore.acquire_many_sync(Semaphore::MAX_PERMITS));
+    let mut acquire = pin!(semaphore.acquire_async());
+    assert!(poll!(acquire.as_mut()).is_pending());
+    let ((), released) = join(acquire, async { semaphore.release() }).await;
+    assert!(released);
+    assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
 });
 ```
 

@@ -104,8 +104,9 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::Lock;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Lock;
     ///
     /// let lock = Lock::default();
     /// assert!(lock.is_free(Relaxed));
@@ -124,8 +125,9 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::Lock;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Lock;
     ///
     /// let lock = Lock::default();
     /// assert!(!lock.is_locked(Relaxed));
@@ -144,8 +146,9 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::Lock;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Lock;
     ///
     /// let lock = Lock::default();
     ///
@@ -166,8 +169,9 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::Lock;
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::Lock;
     ///
     /// let lock = Lock::default();
     /// assert!(!lock.is_poisoned(Relaxed));
@@ -188,15 +192,27 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::Lock;
+    /// use std::pin::pin;
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
-    /// let lock = Lock::default();
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
     ///
-    /// futures::executor::block_on(async {
-    ///     lock.lock_async().await;
+    /// use saa::Lock;
+    ///
+    /// let lock = Lock::default();
+    /// assert!(lock.lock_sync());
+    ///
+    /// block_on(async {
+    ///     let mut acquire = pin!(lock.lock_async());
+    ///     assert!(poll!(acquire.as_mut()).is_pending());
+    ///     let (acquired, released) = join(acquire, async { lock.release_lock() }).await;
+    ///     assert!(acquired);
+    ///     assert!(released);
     ///     assert!(lock.is_locked(Relaxed));
-    ///     assert!(!lock.is_shared(Relaxed))
+    ///     assert!(!lock.is_shared(Relaxed));
+    ///     assert!(lock.release_lock());
     /// });
     /// ```
     #[inline]
@@ -211,8 +227,9 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockError};
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::{Lock, TryLockError};
     ///
     /// let lock = Lock::default();
     ///
@@ -234,16 +251,32 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::Lock;
+    /// use std::cell::Cell;
+    /// use std::pin::pin;
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
-    /// let lock = Lock::default();
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
     ///
-    /// futures::executor::block_on(async {
-    ///     lock.lock_async().await;
+    /// use saa::Lock;
+    ///
+    /// let lock = Lock::default();
+    /// assert!(lock.lock_sync());
+    /// let waits = Cell::new(0);
+    ///
+    /// block_on(async {
+    ///     let mut acquire = pin!(lock.lock_async_with(|| waits.set(waits.get() + 1)));
+    ///     assert!(poll!(acquire.as_mut()).is_pending());
+    ///     assert_eq!(waits.get(), 1);
+    ///     let (acquired, released) = join(acquire, async { lock.release_lock() }).await;
+    ///     assert!(acquired);
+    ///     assert!(released);
     ///     assert!(lock.is_locked(Relaxed));
-    ///     assert!(!lock.is_shared(Relaxed))
+    ///     assert!(!lock.is_shared(Relaxed));
+    ///     assert!(lock.release_lock());
     /// });
+    /// assert_eq!(waits.get(), 1);
     /// ```
     #[inline]
     pub async fn lock_async_with<F: FnOnce()>(&self, begin_wait: F) -> bool {
@@ -278,8 +311,9 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockError};
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::{Lock, TryLockError};
     ///
     /// let lock = Lock::default();
     ///
@@ -350,15 +384,27 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::Lock;
+    /// use std::pin::pin;
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
-    /// let lock = Lock::default();
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
     ///
-    /// futures::executor::block_on(async {
-    ///     lock.share_async().await;
+    /// use saa::Lock;
+    ///
+    /// let lock = Lock::default();
+    /// assert!(lock.lock_sync());
+    ///
+    /// block_on(async {
+    ///     let mut acquire = pin!(lock.share_async());
+    ///     assert!(poll!(acquire.as_mut()).is_pending());
+    ///     let (acquired, released) = join(acquire, async { lock.release_lock() }).await;
+    ///     assert!(acquired);
+    ///     assert!(released);
     ///     assert!(!lock.is_locked(Relaxed));
-    ///     assert!(lock.is_shared(Relaxed))
+    ///     assert!(lock.is_shared(Relaxed));
+    ///     assert!(lock.release_share());
     /// });
     /// ```
     #[inline]
@@ -373,8 +419,9 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockError};
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::{Lock, TryLockError};
     ///
     /// let lock = Lock::default();
     ///
@@ -396,16 +443,32 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::Lock;
+    /// use std::cell::Cell;
+    /// use std::pin::pin;
     /// use std::sync::atomic::Ordering::Relaxed;
     ///
-    /// let lock = Lock::default();
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
     ///
-    /// futures::executor::block_on(async {
-    ///     lock.share_async().await;
+    /// use saa::Lock;
+    ///
+    /// let lock = Lock::default();
+    /// assert!(lock.lock_sync());
+    /// let waits = Cell::new(0);
+    ///
+    /// block_on(async {
+    ///     let mut acquire = pin!(lock.share_async_with(|| waits.set(waits.get() + 1)));
+    ///     assert!(poll!(acquire.as_mut()).is_pending());
+    ///     assert_eq!(waits.get(), 1);
+    ///     let (acquired, released) = join(acquire, async { lock.release_lock() }).await;
+    ///     assert!(acquired);
+    ///     assert!(released);
     ///     assert!(!lock.is_locked(Relaxed));
-    ///     assert!(lock.is_shared(Relaxed))
+    ///     assert!(lock.is_shared(Relaxed));
+    ///     assert!(lock.release_share());
     /// });
+    /// assert_eq!(waits.get(), 1);
     /// ```
     #[inline]
     pub async fn share_async_with<F: FnOnce()>(&self, begin_wait: F) -> bool {
@@ -440,8 +503,9 @@ impl Lock {
     /// # Examples
     ///
     /// ```
-    /// use saa::{Lock, TryLockError};
     /// use std::sync::atomic::Ordering::Relaxed;
+    ///
+    /// use saa::{Lock, TryLockError};
     ///
     /// let lock = Lock::default();
     ///

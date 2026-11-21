@@ -1,3 +1,5 @@
+#[cfg(feature = "lock_api")]
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -5,70 +7,72 @@ use std::sync::atomic::Ordering::{Relaxed, Release};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(feature = "lock_api")]
+use futures::executor::block_on;
+
 use crate::{Barrier, Gate, Lock, Pager, Semaphore, gate, lock};
+#[cfg(feature = "lock_api")]
+use crate::{Mutex, RwLock, lock_async as lock_mutex_async, read_async, write_async};
+
+fn join_threads(threads: Vec<thread::JoinHandle<()>>) {
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
+
+async fn join_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
 
 #[test]
 fn future_size() {
-    let limit = 168;
-    let limit_relaxed = 208;
     let lock = Lock::default();
-
-    let lock_fut_size = size_of_val(&lock.lock_async());
-    assert!(lock_fut_size <= limit, "{lock_fut_size}");
-
-    let lock_with_fut_size = size_of_val(&lock.lock_async_with(|| {}));
-    assert!(lock_with_fut_size <= limit, "{lock_with_fut_size}");
-
-    let share_fut_size = size_of_val(&lock.share_async());
-    assert!(share_fut_size <= limit, "{share_fut_size}");
-
-    let share_with_fut_size = size_of_val(&lock.share_async_with(|| {}));
-    assert!(share_with_fut_size <= limit, "{share_with_fut_size}");
-
     let barrier = Barrier::default();
-
-    let barrier_fut_size = size_of_val(&barrier.wait_async());
-    assert!(barrier_fut_size <= limit_relaxed, "{barrier_fut_size}");
-
-    let barrier_with_fut_size = size_of_val(&barrier.wait_async_with(|| {}));
-    assert!(
-        barrier_with_fut_size <= limit_relaxed,
-        "{barrier_with_fut_size}"
-    );
-
     let semaphore = Semaphore::default();
-
-    let acquire_fut_size = size_of_val(&semaphore.acquire_async());
-    assert!(acquire_fut_size <= limit_relaxed, "{acquire_fut_size}");
-
-    let acquire_with_fut_size = size_of_val(&semaphore.acquire_async_with(|| {}));
-    assert!(
-        acquire_with_fut_size <= limit_relaxed,
-        "{acquire_with_fut_size}"
-    );
-
-    let acquire_many_fut_size = size_of_val(&semaphore.acquire_many_async(1));
-    assert!(
-        acquire_many_fut_size <= limit_relaxed,
-        "{acquire_many_fut_size}"
-    );
-
-    let acquire_many_with_fut_size = size_of_val(&semaphore.acquire_many_async_with(1, || {}));
-    assert!(
-        acquire_many_with_fut_size <= limit_relaxed,
-        "{acquire_many_with_fut_size}"
-    );
-
     let gate = Gate::default();
 
-    let enter_fut_size = size_of_val(&gate.enter_async());
-    assert!(enter_fut_size <= limit_relaxed, "{enter_fut_size}");
-
-    let enter_with_fut_size = size_of_val(&gate.enter_async_with(|| {}));
-    assert!(
-        enter_with_fut_size <= limit_relaxed,
-        "{enter_with_fut_size}"
-    );
+    for (name, size, limit) in [
+        ("lock", size_of_val(&lock.lock_async()), 168),
+        ("lock_with", size_of_val(&lock.lock_async_with(|| {})), 168),
+        ("share", size_of_val(&lock.share_async()), 168),
+        (
+            "share_with",
+            size_of_val(&lock.share_async_with(|| {})),
+            168,
+        ),
+        ("barrier", size_of_val(&barrier.wait_async()), 208),
+        (
+            "barrier_with",
+            size_of_val(&barrier.wait_async_with(|| {})),
+            208,
+        ),
+        ("acquire", size_of_val(&semaphore.acquire_async()), 208),
+        (
+            "acquire_with",
+            size_of_val(&semaphore.acquire_async_with(|| {})),
+            208,
+        ),
+        (
+            "acquire_many",
+            size_of_val(&semaphore.acquire_many_async(1)),
+            208,
+        ),
+        (
+            "acquire_many_with",
+            size_of_val(&semaphore.acquire_many_async_with(1, || {})),
+            208,
+        ),
+        ("enter", size_of_val(&gate.enter_async()), 208),
+        (
+            "enter_with",
+            size_of_val(&gate.enter_async_with(|| {})),
+            208,
+        ),
+    ] {
+        assert!(size <= limit, "{name}: {size} > {limit}");
+    }
 }
 
 #[test]
@@ -110,9 +114,7 @@ async fn lock_async() {
     check.fetch_sub(usize::MAX, Relaxed);
     assert!(lock.release_lock());
 
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_tasks(tasks).await;
 
     assert_eq!(check.load(Relaxed), 0);
 
@@ -161,9 +163,7 @@ fn lock_sync() {
     check.fetch_sub(usize::MAX, Relaxed);
     assert!(lock.release_lock());
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
+    join_threads(threads);
 
     assert_eq!(check.load(Relaxed), 0);
 }
@@ -199,270 +199,126 @@ fn lock_wait_queue() {
 
     assert!(lock.release_lock());
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
+    join_threads(threads);
 }
 
 #[test]
-fn lock_sync_wait_callback() {
+fn lock_sync_wait_and_poison() {
     let num_threads = if cfg!(miri) {
         4
     } else {
         Lock::MAX_SHARED_OWNERS
     };
-    let barrier = Arc::new(Barrier::with_count(num_threads + 1));
-    let lock = Arc::new(Lock::default());
+    for poison in [false, true] {
+        let barrier = Arc::new(Barrier::with_count(num_threads + 1));
+        let lock = Arc::new(Lock::default());
+        assert!(lock.lock_sync());
 
-    lock.lock_sync();
-
-    let mut threads = Vec::new();
-    for i in 0..num_threads {
-        let barrier = barrier.clone();
-        let lock = lock.clone();
-        threads.push(thread::spawn(move || {
-            let result = if i % 7 == 3 {
-                lock.lock_sync_with(|| {
+        let mut threads = Vec::new();
+        for i in 0..num_threads {
+            let barrier = barrier.clone();
+            let lock = lock.clone();
+            threads.push(thread::spawn(move || {
+                let exclusive = i % 2 == 0;
+                let begin_wait = || {
                     barrier.wait_sync();
-                });
-                lock.release_lock()
-            } else {
-                lock.share_sync_with(|| {
-                    barrier.wait_sync();
-                });
-                lock.release_share()
-            };
-            assert!(result);
-        }));
-    }
-
-    barrier.wait_sync();
-    assert!(lock.release_lock());
-
-    for thread in threads {
-        thread.join().unwrap();
-    }
-}
-
-#[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-async fn lock_async_wait_callback() {
-    let num_tasks = 8;
-    let barrier = Arc::new(AtomicUsize::new(num_tasks));
-    let lock = Arc::new(Lock::default());
-
-    lock.lock_sync();
-
-    let mut tasks = Vec::new();
-    for i in 0..num_tasks {
-        let barrier = barrier.clone();
-        let lock = lock.clone();
-        tasks.push(tokio::task::spawn(async move {
-            let result = if i % 7 == 3 {
-                lock.lock_async_with(|| {
-                    barrier.fetch_sub(1, Relaxed);
-                })
-                .await;
-                lock.release_lock()
-            } else {
-                lock.share_async_with(|| {
-                    barrier.fetch_sub(1, Relaxed);
-                })
-                .await;
-                lock.release_share()
-            };
-            assert!(result);
-        }));
-    }
-
-    while barrier.load(Relaxed) != 0 {
-        tokio::task::yield_now().await;
-    }
-    assert!(lock.release_lock());
-
-    for task in tasks {
-        task.await.unwrap();
-    }
-}
-
-#[test]
-fn lock_poison_sync() {
-    let num_threads = if cfg!(miri) {
-        4
-    } else {
-        Lock::MAX_SHARED_OWNERS
-    };
-    let num_iters = if cfg!(miri) { 4 } else { 64 };
-    let lock = Arc::new(Lock::default());
-
-    lock.lock_sync();
-
-    let mut threads = Vec::new();
-    for _ in 0..num_threads {
-        let lock = lock.clone();
-        threads.push(thread::spawn(move || {
-            for j in 0..num_iters {
-                if j % 11 == 0 {
-                    if !lock.lock_sync() {
-                        assert!(lock.is_poisoned(Relaxed));
-
-                        let mut waited = false;
-                        assert!(!lock.share_sync_with(|| waited = true));
-                        assert!(!waited);
-                    }
-                } else if !lock.share_sync() {
+                };
+                let acquired = if exclusive {
+                    lock.lock_sync_with(begin_wait)
+                } else {
+                    lock.share_sync_with(begin_wait)
+                };
+                assert_eq!(acquired, !poison);
+                if acquired {
+                    assert!(if exclusive {
+                        lock.release_lock()
+                    } else {
+                        lock.release_share()
+                    });
+                } else {
                     assert!(lock.is_poisoned(Relaxed));
-
                     let mut waited = false;
+                    assert!(!lock.lock_sync());
+                    assert!(!lock.share_sync());
                     assert!(!lock.lock_sync_with(|| waited = true));
+                    assert!(!lock.share_sync_with(|| waited = true));
                     assert!(!waited);
                 }
-            }
-        }));
+            }));
+        }
+
+        barrier.wait_sync();
+        assert!(if poison {
+            lock.poison_lock()
+        } else {
+            lock.release_lock()
+        });
+        join_threads(threads);
+        if poison {
+            assert!(lock.clear_poison());
+        }
+        assert!(lock.lock_sync());
+        assert!(lock.release_lock());
     }
-
-    assert!(lock.poison_lock());
-
-    for thread in threads {
-        thread.join().unwrap();
-    }
-
-    assert!(lock.clear_poison());
-    assert!(lock.lock_sync());
-    assert!(lock.release_lock());
 }
 
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-async fn lock_poison_async() {
+async fn lock_async_wait_and_poison() {
     let num_tasks = 8;
-    let num_iters = 64;
-    let lock = Arc::new(Lock::default());
+    for poison in [false, true] {
+        let waiting = Arc::new(AtomicUsize::new(num_tasks));
+        let lock = Arc::new(Lock::default());
+        assert!(lock.lock_sync());
 
-    lock.lock_sync();
-
-    let mut tasks = Vec::new();
-    for _ in 0..num_tasks {
-        let lock = lock.clone();
-        tasks.push(tokio::task::spawn(async move {
-            for j in 0..num_iters {
-                if j % 11 == 0 {
-                    if !lock.lock_async().await {
-                        assert!(lock.is_poisoned(Relaxed));
-
-                        let mut waited = false;
-                        assert!(!lock.share_async_with(|| waited = true).await);
-                        assert!(!waited);
-                    }
-                } else if !lock.share_async().await {
+        let mut tasks = Vec::new();
+        for i in 0..num_tasks {
+            let waiting = waiting.clone();
+            let lock = lock.clone();
+            tasks.push(tokio::spawn(async move {
+                let exclusive = i % 2 == 0;
+                let begin_wait = || {
+                    waiting.fetch_sub(1, Relaxed);
+                };
+                let acquired = if exclusive {
+                    lock.lock_async_with(begin_wait).await
+                } else {
+                    lock.share_async_with(begin_wait).await
+                };
+                assert_eq!(acquired, !poison);
+                if acquired {
+                    assert!(if exclusive {
+                        lock.release_lock()
+                    } else {
+                        lock.release_share()
+                    });
+                } else {
                     assert!(lock.is_poisoned(Relaxed));
-
                     let mut waited = false;
+                    assert!(!lock.lock_async().await);
+                    assert!(!lock.share_async().await);
                     assert!(!lock.lock_async_with(|| waited = true).await);
+                    assert!(!lock.share_async_with(|| waited = true).await);
                     assert!(!waited);
                 }
-            }
-        }));
+            }));
+        }
+
+        while waiting.load(Relaxed) != 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(if poison {
+            lock.poison_lock()
+        } else {
+            lock.release_lock()
+        });
+        join_tasks(tasks).await;
+        if poison {
+            assert!(lock.clear_poison());
+        }
+        assert!(lock.lock_async().await);
+        assert!(lock.release_lock());
     }
-
-    assert!(lock.poison_lock());
-
-    for task in tasks {
-        task.await.unwrap();
-    }
-
-    assert!(lock.clear_poison());
-    assert!(lock.lock_sync());
-    assert!(lock.release_lock());
-}
-
-#[test]
-fn lock_poison_wait_sync() {
-    let num_threads = if cfg!(miri) {
-        4
-    } else {
-        Lock::MAX_SHARED_OWNERS
-    };
-    let barrier = Arc::new(Barrier::with_count(num_threads + 1));
-    let lock = Arc::new(Lock::default());
-
-    lock.lock_sync();
-
-    let mut threads = Vec::new();
-    for i in 0..num_threads {
-        let barrier = barrier.clone();
-        let lock = lock.clone();
-        threads.push(thread::spawn(move || {
-            if i % 2 == 0 {
-                assert!(!lock.lock_sync_with(|| {
-                    barrier.wait_sync();
-                }));
-            } else {
-                assert!(!lock.share_sync_with(|| {
-                    barrier.wait_sync();
-                }));
-            }
-        }));
-    }
-
-    barrier.wait_sync();
-    assert!(lock.poison_lock());
-
-    for thread in threads {
-        thread.join().unwrap();
-    }
-
-    assert!(lock.clear_poison());
-    assert!(lock.lock_sync());
-    assert!(lock.release_lock());
-}
-
-#[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-async fn lock_poison_wait_async() {
-    let num_tasks = 8;
-    let barrier = Arc::new(AtomicUsize::new(num_tasks));
-    let lock = Arc::new(Lock::default());
-
-    lock.lock_sync();
-
-    let mut tasks = Vec::new();
-    for i in 0..num_tasks {
-        let barrier = barrier.clone();
-        let lock = lock.clone();
-        tasks.push(tokio::task::spawn(async move {
-            if i % 2 == 0 {
-                assert!(
-                    !lock
-                        .lock_async_with(|| {
-                            barrier.fetch_sub(1, Relaxed);
-                        })
-                        .await
-                );
-            } else {
-                assert!(
-                    !lock
-                        .share_async_with(|| {
-                            barrier.fetch_sub(1, Relaxed);
-                        })
-                        .await
-                );
-            }
-        }));
-    }
-
-    while barrier.load(Relaxed) != 0 {
-        tokio::task::yield_now().await;
-    }
-    assert!(lock.poison_lock());
-
-    for task in tasks {
-        task.await.unwrap();
-    }
-
-    assert!(lock.clear_poison());
-    assert!(lock.lock_sync());
-    assert!(lock.release_lock());
 }
 
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
@@ -470,53 +326,56 @@ async fn lock_poison_wait_async() {
 async fn lock_pager() {
     let num_tasks = 8;
     let num_iters = 64;
-    let check = Arc::new(AtomicUsize::new(0));
-    let lock = Arc::new(Lock::default());
-
-    let mut threads = Vec::new();
-    let mut tasks = Vec::new();
-    for i in 0..num_tasks {
-        let check = check.clone();
-        let lock = lock.clone();
-        if i % 2 == 0 {
-            tasks.push(tokio::spawn(async move {
-                let mut pinned_pager = pin!(Pager::default());
-                for _ in 0..num_iters {
-                    lock.register_pager(&mut pinned_pager, lock::Mode::Shared, false);
-                    match pinned_pager.poll_async().await {
-                        Ok(true) => {
-                            check.fetch_add(1, Relaxed);
-                            lock.release_share();
-                        }
-                        _ => unreachable!(),
+    for wait_only in [false, true] {
+        let check = Arc::new(AtomicUsize::new(0));
+        let lock = Arc::new(Lock::default());
+        let mut threads = Vec::new();
+        let mut tasks = Vec::new();
+        for i in 0..num_tasks {
+            let check = check.clone();
+            let lock = lock.clone();
+            if i % (if wait_only { 4 } else { 2 }) == 0 {
+                tasks.push(tokio::spawn(async move {
+                    let mut pager = pin!(Pager::default());
+                    for j in 0..num_iters {
+                        let mode = if wait_only && j % 7 == 0 {
+                            lock::Mode::Exclusive
+                        } else {
+                            lock::Mode::Shared
+                        };
+                        assert!(lock.register_pager(&mut pager, mode, false));
+                        assert_eq!(pager.poll_async().await, Ok(true));
+                        check.fetch_add(1, Relaxed);
+                        assert!(if mode == lock::Mode::Exclusive {
+                            lock.release_lock()
+                        } else {
+                            lock.release_share()
+                        });
                     }
-                }
-            }));
-        } else {
-            threads.push(thread::spawn(move || {
-                let mut pinned_pager = pin!(Pager::default());
-                for _ in 0..num_iters {
-                    lock.register_pager(&mut pinned_pager, lock::Mode::Exclusive, true);
-                    match pinned_pager.poll_sync() {
-                        Ok(true) => {
-                            check.fetch_add(1, Relaxed);
-                            lock.release_lock();
+                }));
+            } else {
+                threads.push(thread::spawn(move || {
+                    let mut pager = pin!(Pager::default());
+                    let mode = if wait_only {
+                        lock::Mode::WaitShared
+                    } else {
+                        lock::Mode::Exclusive
+                    };
+                    for _ in 0..num_iters {
+                        assert!(lock.register_pager(&mut pager, mode, true));
+                        assert_eq!(pager.poll_sync(), Ok(true));
+                        check.fetch_add(1, Relaxed);
+                        if !wait_only {
+                            assert!(lock.release_lock());
                         }
-                        _ => unreachable!(),
                     }
-                }
-            }));
+                }));
+            }
         }
+        join_threads(threads);
+        join_tasks(tasks).await;
+        assert_eq!(check.load(Relaxed), num_iters * num_tasks);
     }
-
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    for task in tasks {
-        task.await.unwrap();
-    }
-
-    assert_eq!(check.load(Relaxed), num_iters * num_tasks);
 }
 
 #[test]
@@ -545,58 +404,6 @@ fn lock_pager_wait() {
     assert_eq!(pinned_pager_2.try_poll(), Ok(false));
 }
 
-#[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-async fn lock_pager_wait_parallel() {
-    let num_tasks = 8;
-    let num_iters = 64;
-    let lock = Arc::new(Lock::default());
-
-    let mut threads = Vec::new();
-    let mut tasks = Vec::new();
-    for i in 0..num_tasks {
-        let lock = lock.clone();
-        if i % 4 == 0 {
-            tasks.push(tokio::spawn(async move {
-                let mut pinned_pager = pin!(Pager::default());
-                for j in 0..num_iters {
-                    let mode = if j % 7 == 0 {
-                        lock::Mode::Exclusive
-                    } else {
-                        lock::Mode::Shared
-                    };
-                    lock.register_pager(&mut pinned_pager, mode, false);
-                    match pinned_pager.poll_async().await {
-                        Ok(true) => {
-                            if mode == lock::Mode::Exclusive {
-                                lock.release_lock();
-                            } else {
-                                lock.release_share();
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            }));
-        } else {
-            threads.push(thread::spawn(move || {
-                let mut pinned_pager = pin!(Pager::default());
-                for _ in 0..num_iters {
-                    lock.register_pager(&mut pinned_pager, lock::Mode::WaitShared, true);
-                    assert!(pinned_pager.poll_sync().is_ok());
-                }
-            }));
-        }
-    }
-
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    for task in tasks {
-        task.await.unwrap();
-    }
-}
-
 #[test]
 fn barrier_sync() {
     let num_threads = if cfg!(miri) { 4 } else { Barrier::MAX_TASKS };
@@ -615,9 +422,7 @@ fn barrier_sync() {
         }));
     }
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
+    join_threads(threads);
     assert_eq!(barrier.count(Relaxed), num_threads);
 }
 
@@ -655,9 +460,7 @@ async fn semaphore_async() {
     check.fetch_sub(11, Relaxed);
     assert!(semaphore.release_many(11));
 
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_tasks(tasks).await;
 
     assert_eq!(check.load(Relaxed), 0);
 
@@ -698,9 +501,7 @@ fn semaphore_sync() {
     check.fetch_sub(Semaphore::MAX_PERMITS, Relaxed);
     assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
+    join_threads(threads);
     assert_eq!(check.load(Relaxed), 0);
 }
 
@@ -721,31 +522,25 @@ fn semaphore_sync_wait_callback() {
         let barrier = barrier.clone();
         let semaphore = semaphore.clone();
         threads.push(thread::spawn(move || {
-            let result = if i % 7 == 3 {
-                semaphore.acquire_sync_with(|| {
-                    if i != 0 {
-                        barrier.wait_sync();
-                    }
-                });
-                semaphore.release()
-            } else {
-                semaphore.acquire_many_sync_with(3, || {
-                    if i != 0 {
-                        barrier.wait_sync();
-                    }
-                });
-                semaphore.release_many(3)
+            let permits = if i % 7 == 3 { 1 } else { 3 };
+            let begin_wait = || {
+                if i != 0 {
+                    barrier.wait_sync();
+                }
             };
-            assert!(result);
+            if permits == 1 {
+                semaphore.acquire_sync_with(begin_wait);
+            } else {
+                assert!(semaphore.acquire_many_sync_with(permits, begin_wait));
+            }
+            assert!(semaphore.release_many(permits));
         }));
     }
 
     barrier.wait_sync();
     assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
+    join_threads(threads);
 }
 
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
@@ -761,23 +556,17 @@ async fn semaphore_async_wait_callback() {
     for i in 0..num_tasks {
         let barrier = barrier.clone();
         let semaphore = semaphore.clone();
-        tasks.push(tokio::task::spawn(async move {
-            let result = if i % 7 == 3 {
-                semaphore
-                    .acquire_async_with(|| {
-                        barrier.fetch_sub(1, Relaxed);
-                    })
-                    .await;
-                semaphore.release()
-            } else {
-                semaphore
-                    .acquire_many_async_with(7, || {
-                        barrier.fetch_sub(1, Relaxed);
-                    })
-                    .await;
-                semaphore.release_many(7)
+        tasks.push(tokio::spawn(async move {
+            let permits = if i % 7 == 3 { 1 } else { 7 };
+            let begin_wait = || {
+                barrier.fetch_sub(1, Relaxed);
             };
-            assert!(result);
+            if permits == 1 {
+                semaphore.acquire_async_with(begin_wait).await;
+            } else {
+                assert!(semaphore.acquire_many_async_with(permits, begin_wait).await);
+            }
+            assert!(semaphore.release_many(permits));
         }));
     }
 
@@ -786,9 +575,7 @@ async fn semaphore_async_wait_callback() {
     }
     assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
 
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_tasks(tasks).await;
 }
 
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
@@ -810,13 +597,9 @@ async fn semaphore_pager() {
                 for _ in 0..num_iters {
                     assert!(!semaphore.register_pager(&mut pinned_pager, usize::MAX, false));
                     semaphore.register_pager(&mut pinned_pager, Semaphore::MAX_PERMITS, false);
-                    match pinned_pager.poll_async().await {
-                        Ok(()) => {
-                            check.fetch_add(1, Relaxed);
-                            semaphore.release_many(Semaphore::MAX_PERMITS);
-                        }
-                        Err(e) => unreachable!("{e:?}"),
-                    }
+                    assert_eq!(pinned_pager.poll_async().await, Ok(()));
+                    check.fetch_add(1, Relaxed);
+                    assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
                 }
             }));
         } else {
@@ -825,24 +608,16 @@ async fn semaphore_pager() {
                 for _ in 0..num_iters {
                     assert!(!semaphore.register_pager(&mut pinned_pager, usize::MAX, true));
                     semaphore.register_pager(&mut pinned_pager, Semaphore::MAX_PERMITS, true);
-                    match pinned_pager.poll_sync() {
-                        Ok(()) => {
-                            check.fetch_add(1, Relaxed);
-                            semaphore.release_many(Semaphore::MAX_PERMITS);
-                        }
-                        Err(e) => unreachable!("{e:?}"),
-                    }
+                    assert_eq!(pinned_pager.poll_sync(), Ok(()));
+                    check.fetch_add(1, Relaxed);
+                    assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
                 }
             }));
         }
     }
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_threads(threads);
+    join_tasks(tasks).await;
 
     assert_eq!(check.load(Relaxed), num_iters * num_tasks);
 }
@@ -878,9 +653,7 @@ async fn gate_async() {
     gate.open();
     assert_eq!(gate.enter_sync(), Ok(gate::State::Open));
 
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_tasks(tasks).await;
 }
 
 #[test]
@@ -913,9 +686,7 @@ fn gate_sync() {
     gate.open();
     assert_eq!(gate.enter_sync(), Ok(gate::State::Open));
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
+    join_threads(threads);
 }
 
 #[test]
@@ -944,7 +715,7 @@ async fn gate_pager() {
     let num_tasks = 8;
     let num_iters = 64;
     let check = Arc::new(AtomicUsize::new(0));
-    let granted = AtomicUsize::new(0);
+    let mut granted = 0;
     let gate = Arc::new(Gate::default());
 
     let mut threads = Vec::new();
@@ -957,12 +728,8 @@ async fn gate_pager() {
                 let mut pinned_pager = pin!(Pager::default());
                 for _ in 0..num_iters {
                     gate.register_pager(&mut pinned_pager, false);
-                    match pinned_pager.poll_async().await {
-                        Ok(_) => {
-                            check.fetch_add(1, Relaxed);
-                        }
-                        Err(e) => unreachable!("{e:?}"),
-                    }
+                    assert_eq!(pinned_pager.poll_async().await, Ok(gate::State::Controlled));
+                    check.fetch_add(1, Relaxed);
                 }
             }));
         } else {
@@ -970,117 +737,82 @@ async fn gate_pager() {
                 let mut pinned_pager = pin!(Pager::default());
                 for _ in 0..num_iters {
                     gate.register_pager(&mut pinned_pager, true);
-                    match pinned_pager.poll_sync() {
-                        Ok(_) => {
-                            check.fetch_add(1, Relaxed);
-                        }
-                        Err(e) => unreachable!("{e:?}"),
-                    }
+                    assert_eq!(pinned_pager.poll_sync(), Ok(gate::State::Controlled));
+                    check.fetch_add(1, Relaxed);
                 }
             }));
         }
     }
 
-    while granted.load(Relaxed) != num_iters * num_tasks {
+    while granted != num_iters * num_tasks {
         if let Ok(n) = gate.permit() {
-            granted.fetch_add(n, Relaxed);
+            granted += n;
         }
     }
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_threads(threads);
+    join_tasks(tasks).await;
 
-    assert_eq!(check.load(Relaxed), granted.load(Relaxed));
+    assert_eq!(check.load(Relaxed), granted);
 }
 
 #[test]
-fn pager_drop_implicit() {
-    let lock = Arc::new(Lock::default());
-
-    lock.lock_sync();
-
-    let mut threads = Vec::new();
-    for i in 0..2 {
-        let lock = lock.clone();
-        threads.push(thread::spawn(move || {
-            if i == 0 {
-                lock.lock_sync();
-                assert!(lock.release_lock());
-            } else {
-                lock.share_sync();
-                assert!(lock.release_share());
-            }
-        }));
-    }
-
+fn pager_drop() {
     for is_sync in [false, true] {
-        let mut pinned_pager = pin!(Pager::default());
-        lock.register_pager(&mut pinned_pager, lock::Mode::Exclusive, is_sync);
-    }
+        let lock = Lock::default();
+        assert!(lock.lock_sync());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(lock.lock_sync());
+                assert!(lock.release_lock());
+            });
+            scope.spawn(|| {
+                assert!(lock.share_sync());
+                assert!(lock.release_share());
+            });
+            {
+                let mut pager = pin!(Pager::default());
+                assert!(lock.register_pager(&mut pager, lock::Mode::Exclusive, is_sync));
+            }
+            assert!(lock.release_lock());
+        });
+        assert!(lock.is_free(Relaxed));
 
-    assert!(lock.release_lock());
+        for mode in [lock::Mode::Exclusive, lock::Mode::Shared] {
+            let mut pager = pin!(Pager::default());
+            assert!(lock.register_pager(&mut pager, mode, is_sync));
+        }
+        assert!(lock.is_free(Relaxed));
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
-
-    lock.lock_sync();
-    assert!(lock.release_lock());
-}
-
-#[test]
-fn drop_pager() {
-    let semaphore = Arc::new(Semaphore::default());
-    assert!(semaphore.acquire_many_sync(Semaphore::MAX_PERMITS));
-
-    let semaphore_clone = semaphore.clone();
-    let thread = thread::spawn(move || {
-        assert!(semaphore_clone.acquire_many_sync(9));
-    });
-
-    {
-        let mut pinned_pager = pin!(Pager::default());
-        assert!(semaphore.register_pager(&mut pinned_pager, 11, false));
-    }
-
-    assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
-    assert!(thread.join().is_ok());
-}
-
-#[test]
-fn drop_completed_pager() {
-    let lock = Lock::default();
-    for mode in [lock::Mode::Exclusive, lock::Mode::Shared] {
-        let mut pager = pin!(Pager::default());
-        assert!(lock.register_pager(&mut pager, mode, true));
-    }
-    assert!(lock.is_free(Relaxed));
-
-    let semaphore = Semaphore::default();
-    {
-        let mut pager = pin!(Pager::default());
-        assert!(semaphore.register_pager(&mut pager, 9, true));
-    }
-    assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS);
-}
-
-#[test]
-fn drop_poisoned_pager() {
-    let lock = Lock::default();
-    {
         assert!(lock.try_lock().is_ok());
-        let mut pager = pin!(Pager::default());
-        assert!(lock.register_pager(&mut pager, lock::Mode::Exclusive, true));
-        assert!(lock.poison_lock());
-        assert!(lock.clear_poison());
-        assert!(lock.try_lock().is_ok());
+        {
+            let mut pager = pin!(Pager::default());
+            assert!(lock.register_pager(&mut pager, lock::Mode::Exclusive, is_sync));
+            assert!(lock.poison_lock());
+            assert!(lock.clear_poison());
+            assert!(lock.try_lock().is_ok());
+        }
+        assert!(lock.is_locked(Relaxed));
+        assert!(lock.release_lock());
+
+        let semaphore = Semaphore::with_permits(0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(semaphore.acquire_many_sync(9));
+                assert!(semaphore.release_many(9));
+            });
+            {
+                let mut pager = pin!(Pager::default());
+                assert!(semaphore.register_pager(&mut pager, 11, is_sync));
+            }
+            assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
+        });
+        {
+            let mut pager = pin!(Pager::default());
+            assert!(semaphore.register_pager(&mut pager, 9, is_sync));
+        }
+        assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS);
     }
-    assert!(lock.is_locked(Relaxed));
-    assert!(lock.release_lock());
 }
 
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
@@ -1138,12 +870,8 @@ async fn lock_chaos() {
         }
     }
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_threads(threads);
+    join_tasks(tasks).await;
 
     assert_eq!(check.load(Relaxed), 0);
 }
@@ -1184,12 +912,8 @@ async fn barrier_chaos() {
         }
     }
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_threads(threads);
+    join_tasks(tasks).await;
 
     assert_eq!(check.load(Relaxed), num_iters);
 }
@@ -1235,12 +959,8 @@ async fn semaphore_chaos() {
         }
     }
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_threads(threads);
+    join_tasks(tasks).await;
 
     assert_eq!(check.load(Relaxed), 0);
 }
@@ -1251,7 +971,7 @@ async fn gate_chaos() {
     let num_tasks = 16;
     let num_iters = 2048;
     let check = Arc::new(AtomicUsize::new(0));
-    let granted = AtomicUsize::new(0);
+    let mut granted = 0;
     let gate = Arc::new(Gate::default());
 
     let mut threads = Vec::new();
@@ -1301,42 +1021,29 @@ async fn gate_chaos() {
         }
     }
 
-    while granted.load(Relaxed) < num_iters / 2 {
+    while granted < num_iters / 2 {
         if let Ok(n) = gate.permit() {
-            granted.fetch_add(n, Relaxed);
+            granted += n;
         }
     }
     gate.seal();
 
-    for thread in threads {
-        thread.join().unwrap();
-    }
-    for task in tasks {
-        task.await.unwrap();
-    }
+    join_threads(threads);
+    join_tasks(tasks).await;
 
-    assert!(check.load(Relaxed) <= granted.load(Relaxed));
+    assert!(check.load(Relaxed) <= granted);
 }
 
 #[cfg(feature = "lock_api")]
 #[test]
 fn poisoned_raw_lock() {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
-    use crate::{Mutex, RwLock, lock_async, read_async, write_async};
-
     let mutex = Mutex::new(0);
     unsafe {
         assert!(mutex.raw().lock_sync());
         assert!(mutex.raw().poison_lock());
     }
     assert!(catch_unwind(AssertUnwindSafe(|| mutex.lock())).is_err());
-    assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            futures::executor::block_on(lock_async(&mutex))
-        }))
-        .is_err()
-    );
+    assert!(catch_unwind(AssertUnwindSafe(|| { block_on(lock_mutex_async(&mutex)) })).is_err());
 
     let rwlock = RwLock::new(0);
     unsafe {
@@ -1345,16 +1052,6 @@ fn poisoned_raw_lock() {
     }
     assert!(catch_unwind(AssertUnwindSafe(|| rwlock.read())).is_err());
     assert!(catch_unwind(AssertUnwindSafe(|| rwlock.write())).is_err());
-    assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            futures::executor::block_on(read_async(&rwlock))
-        }))
-        .is_err()
-    );
-    assert!(
-        catch_unwind(AssertUnwindSafe(|| {
-            futures::executor::block_on(write_async(&rwlock))
-        }))
-        .is_err()
-    );
+    assert!(catch_unwind(AssertUnwindSafe(|| { block_on(read_async(&rwlock)) })).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| { block_on(write_async(&rwlock)) })).is_err());
 }

@@ -78,12 +78,22 @@ impl Barrier {
     /// # Examples
     ///
     /// ```
+    /// use std::pin::pin;
+    ///
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
+    ///
     /// use saa::Barrier;
     ///
-    /// let barrier = Barrier::with_count(1);
+    /// let barrier = Barrier::with_count(2);
     ///
-    /// futures::executor::block_on(async {
-    ///     assert!(barrier.wait_async().await);
+    /// block_on(async {
+    ///     let mut first = pin!(barrier.wait_async());
+    ///     assert!(poll!(first.as_mut()).is_pending());
+    ///     let (first_is_last, second_is_last) = join(first, barrier.wait_async()).await;
+    ///     assert!(!first_is_last);
+    ///     assert!(second_is_last);
     /// });
     /// ```
     #[inline]
@@ -99,15 +109,27 @@ impl Barrier {
     /// # Examples
     ///
     /// ```
+    /// use std::cell::Cell;
+    /// use std::pin::pin;
+    ///
+    /// use futures::executor::block_on;
+    /// use futures::future::join;
+    /// use futures::poll;
+    ///
     /// use saa::Barrier;
     ///
-    /// let barrier = Barrier::with_count(1);
+    /// let barrier = Barrier::with_count(2);
+    /// let waits = Cell::new(0);
     ///
-    /// futures::executor::block_on(async {
-    ///     let mut wait = false;
-    ///     assert!(barrier.wait_async_with(|| { wait = true; }).await);
-    ///     assert!(!wait);
+    /// block_on(async {
+    ///     let mut first = pin!(barrier.wait_async_with(|| waits.set(waits.get() + 1)));
+    ///     assert!(poll!(first.as_mut()).is_pending());
+    ///     assert_eq!(waits.get(), 1);
+    ///     let (first_is_last, second_is_last) = join(first, barrier.wait_async()).await;
+    ///     assert!(!first_is_last);
+    ///     assert!(second_is_last);
     /// });
+    /// assert_eq!(waits.get(), 1);
     /// ```
     #[inline]
     pub async fn wait_async_with<F: FnOnce()>(&self, mut begin_wait: F) -> bool {
