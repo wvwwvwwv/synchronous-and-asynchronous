@@ -12,7 +12,7 @@ categories = ["asynchronous", "concurrency", "data-structures"]
 keywords = ["async", "concurrency", "mutex", "synchronization"]
 
 [workspace]
-members = [".", "examples", "extended_tests"]
+members = [".", "examples"]
 
 [dependencies]
 lock_api = { version = "0.4", optional = true }

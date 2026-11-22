@@ -135,6 +135,8 @@ example();
 
 `saa::Barrier` waits until a specified number of tasks or threads have arrived before releasing them. It can be reused; release does not guarantee simultaneous execution. A count of zero never completes a wait.
 
+Cancelling a queued arrival keeps its contribution to the current round, but reduces the number of arrivals required by subsequent rounds. Cancellation before arrival, while waiting for a round reset, or after the round's queue is detached does not reduce the round size.
+
 ```rust
 use std::sync::Arc;
 use std::thread;

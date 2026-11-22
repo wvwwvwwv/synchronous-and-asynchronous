@@ -301,10 +301,12 @@ impl Gate {
 
     /// Enters the [`Gate`] asynchronously.
     ///
-    /// This method does not return until [`Gate::open`], [`Gate::permit`], [`Gate::reject`], or
-    /// [`Gate::seal`] is invoked by other tasks, or the current task is cancelled.
+    /// An open or sealed [`Gate`] returns immediately. In the controlled state, this method waits
+    /// until [`Gate::open`], [`Gate::permit`], [`Gate::reject`], or [`Gate::seal`] resolves the request,
+    /// or cancellation of another waiter causes a spurious failure.
     ///
-    /// Returns the current state of the [`Gate`].
+    /// Returns the state of the [`Gate`] when entry was permitted, which may differ from its current
+    /// state when the result is received.
     ///
     /// # Errors
     ///
@@ -344,10 +346,12 @@ impl Gate {
 
     /// Enters the [`Gate`] synchronously.
     ///
-    /// This method does not return until [`Gate::open`], [`Gate::permit`], [`Gate::reject`], or
-    /// [`Gate::seal`] is invoked by other tasks.
+    /// An open or sealed [`Gate`] returns immediately. In the controlled state, this method waits
+    /// until [`Gate::open`], [`Gate::permit`], [`Gate::reject`], or [`Gate::seal`] resolves the request,
+    /// or cancellation of another waiter causes a spurious failure.
     ///
-    /// Returns the current state of the [`Gate`].
+    /// Returns the state of the [`Gate`] when entry was permitted, which may differ from its current
+    /// state when the result is received.
     ///
     /// # Errors
     ///
@@ -391,8 +395,9 @@ impl Gate {
 
     /// Enters the [`Gate`] asynchronously with a wait callback.
     ///
-    /// Returns the current state of the [`Gate`]. The callback is invoked when the task starts
-    /// waiting.
+    /// Returns the state of the [`Gate`] when entry was permitted, which may differ from its current
+    /// state when the result is received. An open or sealed [`Gate`] returns immediately.
+    /// The callback is invoked when the task starts waiting.
     ///
     /// # Errors
     ///
@@ -436,8 +441,9 @@ impl Gate {
 
     /// Enters the [`Gate`] synchronously with a wait callback.
     ///
-    /// Returns the current state of the [`Gate`]. The callback is invoked when the task starts
-    /// waiting.
+    /// Returns the state of the [`Gate`] when entry was permitted, which may differ from its current
+    /// state when the result is received. An open or sealed [`Gate`] returns immediately.
+    /// The callback is invoked when the task starts waiting.
     ///
     /// # Errors
     ///

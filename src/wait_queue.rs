@@ -5,7 +5,8 @@ use std::future::Future;
 #[cfg(not(feature = "loom"))]
 use std::hint::spin_loop;
 use std::marker::PhantomPinned;
-use std::mem::align_of;
+use std::mem::{align_of, forget};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::ptr::{from_ref, null, null_mut};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
@@ -144,6 +145,7 @@ impl WaitQueue {
                 debug_assert!(!(*entry_ptr).pollable.load(Relaxed));
                 (*entry_ptr).prev_entry_ptr.store(null_mut(), Relaxed);
                 (*entry_ptr).opcode = opcode;
+                (*entry_ptr).monitor.clear_waker();
                 (*entry_ptr).monitor = monitor;
                 (*entry_ptr)
                     .addr
@@ -309,6 +311,7 @@ impl Drop for WaitQueue {
                 ((*entry_ptr).drop_callback)(entry_ptr);
                 (*entry_ptr).pollable.store(false, Release);
             }
+            (*entry_ptr).monitor.clear_waker();
             entry_ptr.drop_in_place();
         }
     }
@@ -503,7 +506,10 @@ impl Entry {
                     Monitor::Async(waker) => {
                         if let Some(waker) = (*waker.get()).take() {
                             (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
-                            waker.wake();
+
+                            // Notification failure must not interrupt completion of other entries.
+                            Self::contain_unwind(|| waker.wake_by_ref());
+                            Self::contain_unwind(|| drop(waker));
                         }
                     }
                     Monitor::Sync(thread) => {
@@ -512,8 +518,8 @@ impl Entry {
 
                             // `std::thread::Thread` uses a platform-dependent `Mutex` that is one
                             // level lower than `std::sync::Mutex`, which does not contain any heap
-                            // allocation code, so this should be infallible.
-                            thread.unpark();
+                            // allocation code, so this should practically be infallible.
+                            Self::contain_unwind(|| thread.unpark());
                         }
                     }
                 }
@@ -524,47 +530,9 @@ impl Entry {
     }
 
     /// Polls the result, synchronously.
+    #[inline]
     pub(crate) fn poll_result_sync(&self) -> u8 {
-        let Monitor::Sync(thread) = &self.monitor else {
-            return Self::ERROR_WRONG_MODE;
-        };
-
-        loop {
-            if let Some(result) = self.try_consume_result() {
-                return result;
-            }
-            if let Some(result) =
-                WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some)
-            {
-                return result;
-            }
-
-            let state = self.state.load(Acquire);
-            if state & Self::RESULT_SET == Self::RESULT_SET {
-                // No need to install the thread.
-                continue;
-            }
-
-            // Replace the thread by clearing the flag first.
-            if state & Self::WAKER_SET == Self::WAKER_SET
-                && self
-                    .state
-                    .compare_exchange_weak(state, state & !Self::WAKER_SET, AcqRel, Acquire)
-                    .is_err()
-            {
-                continue;
-            }
-
-            unsafe {
-                (*thread.get()).replace(current());
-            }
-            if (self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET)
-                != Self::RESULT_SET
-            {
-                // The result has not been set, so the thread will be signaled once it is.
-                park();
-            }
-        }
+        self.poll_result_sync_with(current, park)
     }
 
     /// The wait queue entry has been enqueued and can be polled.
@@ -596,6 +564,19 @@ impl Entry {
             return u8::try_from(state & ((1_u16 << u8::BITS) - 1)).ok();
         }
         None
+    }
+
+    /// Contains a callback panic and safely drops the panic payload.
+    #[inline]
+    fn contain_unwind<F: FnOnce()>(f: F) -> bool {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                forget(secondary);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Polls the result, asynchronously.
@@ -646,8 +627,341 @@ impl Entry {
 
         Poll::Pending
     }
+
+    /// Polls the result, asynchronously, with supplied thread operations.
+    fn poll_result_sync_with<C: FnMut() -> Thread, P: FnMut()>(
+        &self,
+        mut current_thread: C,
+        mut park_thread: P,
+    ) -> u8 {
+        let Monitor::Sync(thread) = &self.monitor else {
+            return Self::ERROR_WRONG_MODE;
+        };
+
+        loop {
+            if let Some(result) = self.try_consume_result() {
+                return result;
+            }
+            if let Some(result) =
+                WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some)
+            {
+                return result;
+            }
+
+            let state = self.state.load(Acquire);
+            if state & Self::RESULT_SET == Self::RESULT_SET {
+                // No need to install the thread.
+                continue;
+            }
+
+            // Replace the thread by clearing the flag first.
+            if state & Self::WAKER_SET == Self::WAKER_SET
+                && self
+                    .state
+                    .compare_exchange_weak(state, state & !Self::WAKER_SET, AcqRel, Acquire)
+                    .is_err()
+            {
+                continue;
+            }
+
+            let panicked = Self::contain_unwind(AssertUnwindSafe(|| {
+                unsafe {
+                    (*thread.get()).replace(current_thread());
+                }
+                if (self.state.fetch_or(Self::WAKER_SET, Release) & Self::RESULT_SET)
+                    != Self::RESULT_SET
+                {
+                    // The result has not been set, so the thread will be signaled once it is.
+                    park_thread();
+                }
+            }));
+            if panicked {
+                // Retry result polling even if thread-handle initialization fails.
+                spin_loop();
+            }
+        }
+    }
+}
+
+impl Monitor {
+    /// Removes any previously set [`Waker`].
+    #[inline]
+    fn clear_waker(&self) {
+        if let Self::Async(slot) = self {
+            if let Some(waker) = unsafe { (*slot.get()).take() } {
+                Entry::contain_unwind(|| drop(waker));
+            }
+        }
+    }
 }
 
 unsafe impl Send for Monitor {}
 
 unsafe impl Sync for Monitor {}
+
+#[cfg(all(test, not(feature = "loom")))]
+mod unwind_tests {
+    use std::cell::Cell;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::task::{RawWaker, RawWakerVTable};
+
+    use super::*;
+    use crate::Lock;
+
+    #[test]
+    fn synchronous_panic_recovery() {
+        for scenario in ["current", "park", "persistent_current"] {
+            let lock = Lock::new();
+            let queue = pin!(WaitQueue::default());
+            queue.as_ref().construct(&lock, Opcode::Exclusive, true);
+            let entry = Entry::entry_ref(queue.entry_ptr());
+            let current_calls = Cell::new(0);
+            let park_calls = Cell::new(0);
+            let persistent = scenario == "persistent_current";
+            assert_eq!(
+                entry.poll_result_sync_with(
+                    || {
+                        current_calls.set(current_calls.get() + 1);
+                        if persistent && current_calls.get() == 3 {
+                            Entry::set_result(queue.entry_ptr(), 0);
+                        }
+                        assert!(
+                            !persistent && (scenario != "current" || current_calls.get() != 1),
+                            "injected current failure"
+                        );
+                        current()
+                    },
+                    || {
+                        assert!(!persistent, "must not park without a thread handle");
+                        park_calls.set(park_calls.get() + 1);
+                        assert!(
+                            scenario != "park" || park_calls.get() != 1,
+                            "injected park failure"
+                        );
+                        Entry::set_result(queue.entry_ptr(), 0);
+                    },
+                ),
+                0,
+                "{scenario}",
+            );
+            assert_eq!(
+                current_calls.get(),
+                if persistent { 3 } else { 2 },
+                "{scenario}"
+            );
+            let expected_parks = match scenario {
+                "current" => 1,
+                "park" => 2,
+                _ => 0,
+            };
+            assert_eq!(park_calls.get(), expected_parks, "{scenario}");
+            assert!(!queue.is_pollable(), "{scenario}");
+        }
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn secondary_panic() {
+        struct Payload(Arc<AtomicUsize>);
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+                panic!("injected payload destructor failure");
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        Entry::contain_unwind(|| std::panic::panic_any(Payload(drops.clone())));
+        assert_eq!(drops.load(Relaxed), 1);
+        assert_eq!(Arc::strong_count(&drops), 1);
+    }
+
+    #[derive(Default)]
+    struct FaultyWaker {
+        fail_clone: AtomicBool,
+        always_fail_wake: AtomicBool,
+        fail_drop: AtomicBool,
+        wakes: AtomicUsize,
+    }
+
+    impl FaultyWaker {
+        fn waker(self: &Arc<Self>) -> Waker {
+            unsafe fn clone(data: *const ()) -> RawWaker {
+                let state = unsafe { &*data.cast::<FaultyWaker>() };
+                assert!(
+                    !state.fail_clone.swap(false, Relaxed),
+                    "injected clone failure"
+                );
+                unsafe { Arc::increment_strong_count(data.cast::<FaultyWaker>()) };
+                RawWaker::new(data, &VTABLE)
+            }
+            unsafe fn wake(data: *const ()) {
+                let state = unsafe { Arc::from_raw(data.cast::<FaultyWaker>()) };
+                state.wakes.fetch_add(1, Relaxed);
+                assert!(
+                    !state.always_fail_wake.load(Relaxed),
+                    "injected wake failure"
+                );
+            }
+            unsafe fn wake_by_ref(data: *const ()) {
+                let state = unsafe { &*data.cast::<FaultyWaker>() };
+                state.wakes.fetch_add(1, Relaxed);
+                assert!(
+                    !state.always_fail_wake.load(Relaxed),
+                    "injected wake failure"
+                );
+            }
+            unsafe fn drop_waker(data: *const ()) {
+                let state = unsafe { Arc::from_raw(data.cast::<FaultyWaker>()) };
+                let fail = state.fail_drop.swap(false, Relaxed);
+                drop(state);
+                assert!(!fail, "injected drop failure");
+            }
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+            let data = Arc::into_raw(self.clone()).cast();
+            // Each owning raw waker holds one Arc reference, including successful clones.
+            unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
+        }
+    }
+
+    fn inject_clone_panic<F: Future>(
+        future: &mut Pin<Box<F>>,
+        replacement: bool,
+        first: &FaultyWaker,
+        second: &FaultyWaker,
+        first_cx: &mut Context<'_>,
+        second_cx: &mut Context<'_>,
+    ) {
+        if replacement {
+            assert!(future.as_mut().poll(first_cx).is_pending());
+            first.fail_drop.store(true, Relaxed);
+            second.fail_clone.store(true, Relaxed);
+            loop {
+                assert!(future.as_mut().poll(second_cx).is_pending());
+            }
+        }
+        first.fail_clone.store(true, Relaxed);
+        let _ = future.as_mut().poll(first_cx);
+    }
+
+    #[test]
+    fn waker_clone_panic_cleanup() {
+        for (replacement, timing) in [
+            (false, "unwind"),
+            (true, "unwind"),
+            (false, "before_completion"),
+            (false, "after_completion"),
+        ] {
+            let first = Arc::new(FaultyWaker::default());
+            let second = Arc::new(FaultyWaker::default());
+            let first_waker = first.waker();
+            let second_waker = second.waker();
+            let mut first_cx = Context::from_waker(&first_waker);
+            let mut second_cx = Context::from_waker(&second_waker);
+            let lock = Lock::new();
+            assert!(lock.lock_sync());
+            let mut retained = None;
+            let failed = catch_unwind(AssertUnwindSafe(|| {
+                let mut local = Box::pin(lock.lock_async());
+                let future = if timing == "unwind" {
+                    &mut local
+                } else {
+                    retained.insert(local)
+                };
+                inject_clone_panic(
+                    future,
+                    replacement,
+                    &first,
+                    &second,
+                    &mut first_cx,
+                    &mut second_cx,
+                );
+            }));
+            assert!(failed.is_err(), "{timing}, replacement={replacement}");
+            if timing == "after_completion" {
+                assert!(lock.release_lock());
+            }
+            drop(retained);
+            assert!(!first.fail_drop.load(Relaxed));
+            if timing != "after_completion" {
+                assert!(lock.is_locked(Relaxed));
+                assert!(lock.release_lock());
+            }
+            assert!(lock.is_free(Relaxed));
+            assert_eq!(Arc::strong_count(&first), 2);
+            assert_eq!(Arc::strong_count(&second), 2);
+        }
+    }
+
+    #[test]
+    fn poll_async_panic() {
+        let state = Arc::new(FaultyWaker::default());
+        let waker = state.waker();
+        let mut cx = Context::from_waker(&waker);
+        let lock = Lock::new();
+        let queue = pin!(WaitQueue::default());
+        queue.as_ref().construct(&lock, Opcode::Exclusive, false);
+        let entry = Entry::entry_ref(queue.entry_ptr());
+        // Simulate a producer that has published the result but not yet finalized it.
+        entry.state.store(Entry::RESULT_SET, Release);
+        state.always_fail_wake.store(true, Relaxed);
+        assert!(catch_unwind(AssertUnwindSafe(|| entry.poll_result_async(&mut cx))).is_err());
+        assert_eq!(state.wakes.load(Relaxed), 1);
+        entry
+            .state
+            .store(Entry::RESULT_SET | Entry::RESULT_FINALIZED, Release);
+        assert_eq!(entry.poll_result_async(&mut cx), Poll::Ready(0));
+    }
+
+    #[test]
+    fn async_monitor_reuse_panic() {
+        let state = Arc::new(FaultyWaker::default());
+        let waker = state.waker();
+        let mut cx = Context::from_waker(&waker);
+        let lock = Lock::new();
+        let queue = pin!(WaitQueue::default());
+        queue.as_ref().construct(&lock, Opcode::Exclusive, false);
+        let entry = Entry::entry_ref(queue.entry_ptr());
+        assert!(entry.poll_result_async(&mut cx).is_pending());
+        // Simulate completion racing just before a poller publishes its waker flag.
+        entry
+            .state
+            .store(Entry::RESULT_SET | Entry::RESULT_FINALIZED, Release);
+        assert_eq!(entry.poll_result_async(&mut cx), Poll::Ready(0));
+        state.fail_drop.store(true, Relaxed);
+        queue.as_ref().construct(&lock, Opcode::Exclusive, false);
+        assert!(!state.fail_drop.load(Relaxed));
+        assert_eq!(Arc::strong_count(&state), 2);
+    }
+
+    #[test]
+    fn panic_with_waiters() {
+        let first = Arc::new(FaultyWaker::default());
+        let second = Arc::new(FaultyWaker::default());
+        let first_waker = first.waker();
+        let second_waker = second.waker();
+        let mut first_cx = Context::from_waker(&first_waker);
+        let mut second_cx = Context::from_waker(&second_waker);
+        let lock = Lock::new();
+        assert!(lock.lock_sync());
+        let mut first_future = Box::pin(lock.share_async());
+        let mut second_future = Box::pin(lock.share_async());
+        assert!(first_future.as_mut().poll(&mut first_cx).is_pending());
+        assert!(second_future.as_mut().poll(&mut second_cx).is_pending());
+        first.always_fail_wake.store(true, Relaxed);
+        first.fail_drop.store(true, Relaxed);
+        assert!(lock.release_lock());
+        assert_eq!(first.wakes.load(Relaxed), 1);
+        assert!(!first.fail_drop.load(Relaxed));
+        assert_eq!(second.wakes.load(Relaxed), 1);
+        assert_eq!(first_future.as_mut().poll(&mut first_cx), Poll::Ready(true));
+        assert_eq!(
+            second_future.as_mut().poll(&mut second_cx),
+            Poll::Ready(true)
+        );
+        assert!(lock.release_share());
+        assert!(lock.release_share());
+    }
+}

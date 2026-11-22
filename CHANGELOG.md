@@ -2,6 +2,9 @@
 
 ## 5.6.5
 
+* Fix `Barrier` future cancellation behavior.
+* Allow `Barrier` counts to decrease after cancellation.
+* Harden `Waker` panic handling.
 * Minor doc updates.
 
 ## 5.6.4

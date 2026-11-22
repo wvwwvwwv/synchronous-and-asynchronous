@@ -22,6 +22,9 @@ use crate::wait_queue::{Entry, WaitQueue};
 ///
 /// The barrier can be reused for successive rounds. Release does not guarantee simultaneous
 /// execution. A barrier with a count of zero never completes a wait.
+///
+/// Cancelling [`Future`] for a queued arrival reduces the number of arrivals required by subsequent
+/// rounds.
 pub struct Barrier {
     /// [`Barrier`] state.
     state: AtomicPtr<()>,
@@ -213,6 +216,11 @@ impl Barrier {
         let wait_queue = pager.wait_queue();
         loop {
             let mut count = state.addr() & WaitQueue::DATA_MASK;
+            if count != 0
+                && Entry::entry_ref(wait_queue.entry_ptr()).opcode() == Opcode::Barrier(true)
+            {
+                wait_queue.construct(self, Opcode::Barrier(false), is_sync);
+            }
             if count == 0 {
                 // The counter cannot be decremented; therefore, wait for the counter to be reset.
                 wait_queue.construct(self, Opcode::Barrier(true), is_sync);
@@ -221,6 +229,14 @@ impl Barrier {
                 }
                 state = self.state.load(Acquire);
             } else if count == 1 {
+                // The last arrival must not detach the queue while cancellation is modifying it.
+                if state.addr() & WaitQueue::LOCKED_FLAG != 0 {
+                    state = WaitQueue::spin_until(
+                        || self.state.load(Acquire),
+                        |state| state.addr() & WaitQueue::LOCKED_FLAG == 0,
+                    );
+                    continue;
+                }
                 // This is the last task to reach the barrier; therefore, we can reset the counter.
                 match self
                     .state
@@ -240,10 +256,29 @@ impl Barrier {
                         }
                         debug_assert!(count <= Self::MAX_TASKS);
 
-                        // Wake up waiting tasks.
-                        anchor_ptr = WaitQueue::to_anchor_ptr(
-                            self.state.swap(without_provenance_mut(count), AcqRel),
-                        );
+                        // Wake up waiting tasks after cancellation cleanup has unlocked the queue.
+                        let mut resetting = self.state.load(Acquire);
+                        loop {
+                            if resetting.addr() & WaitQueue::LOCKED_FLAG != 0 {
+                                resetting = WaitQueue::spin_until(
+                                    || self.state.load(Acquire),
+                                    |state| state.addr() & WaitQueue::LOCKED_FLAG == 0,
+                                );
+                                continue;
+                            }
+                            match self.state.compare_exchange(
+                                resetting,
+                                without_provenance_mut(count),
+                                AcqRel,
+                                Acquire,
+                            ) {
+                                Ok(value) => {
+                                    anchor_ptr = WaitQueue::to_anchor_ptr(value);
+                                    break;
+                                }
+                                Err(new_state) => resetting = new_state,
+                            }
+                        }
                         if !anchor_ptr.is_null() {
                             let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
                             Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {

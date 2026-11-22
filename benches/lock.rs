@@ -103,8 +103,8 @@ fn wait_awake(c: &mut Criterion) {
                 let thread = thread::spawn(move || {
                     let mut start = Instant::now();
                     lock_clone.lock_sync_with(|| {
-                        entered_clone.swap(true, Release);
                         start = Instant::now();
+                        entered_clone.store(true, Release);
                     });
                     start.elapsed()
                 });
@@ -175,7 +175,41 @@ fn multi_threaded_pager_workload(iters: u64, num_threads: usize, num_cycles: usi
             let start = Instant::now();
             for _ in 0..iters {
                 let mut pager = pin!(Pager::default());
-                lock.register_pager(&mut pager, saa::lock::Mode::WaitExclusive, true);
+                assert!(lock.register_pager(&mut pager, saa::lock::Mode::WaitExclusive, true));
+                assert!(pager.poll_sync().unwrap());
+                assert!(lock.lock_sync());
+                let acc = black_box({
+                    (black_box(0)..black_box(num_cycles)).fold(black_box(0), |acc, v| acc + v)
+                });
+                assert_eq!(acc, (0..num_cycles).sum::<usize>());
+                assert!(lock.release_lock());
+            }
+            start.elapsed()
+        });
+        threads.push(join);
+    }
+    threads
+        .into_iter()
+        .fold(Duration::from_nanos(0), |acc, t| acc.max(t.join().unwrap()))
+}
+
+fn multi_threaded_reused_pager_workload(
+    iters: u64,
+    num_threads: usize,
+    num_cycles: usize,
+) -> Duration {
+    let lock = Arc::new(Lock::default());
+    let mut threads = Vec::with_capacity(num_threads);
+    let barrier = Arc::new(Barrier::with_count(num_threads));
+    for _ in 0..num_threads {
+        let barrier = barrier.clone();
+        let lock = lock.clone();
+        let join = thread::spawn(move || {
+            let mut pager = pin!(Pager::default());
+            barrier.wait_sync();
+            let start = Instant::now();
+            for _ in 0..iters {
+                assert!(lock.register_pager(&mut pager, saa::lock::Mode::WaitExclusive, true));
                 assert!(pager.poll_sync().unwrap());
                 assert!(lock.lock_sync());
                 let acc = black_box({
@@ -195,13 +229,19 @@ fn multi_threaded_pager_workload(iters: u64, num_threads: usize, num_cycles: usi
 
 macro_rules! multi_threaded_pager {
     ($name:ident, $num_threads:expr, $num_cycles:expr) => {
+        multi_threaded_pager!(
+            $name,
+            $num_threads,
+            $num_cycles,
+            multi_threaded_pager_workload
+        );
+    };
+    ($name:ident, $num_threads:expr, $num_cycles:expr, $workload:ident) => {
         fn $name(c: &mut Criterion) {
             let mut bench_name = "Lock: ".to_owned();
             bench_name.push_str(stringify!($name));
             c.bench_function(&bench_name, |b| {
-                b.iter_custom(|iters| {
-                    multi_threaded_pager_workload(iters, $num_threads, $num_cycles)
-                })
+                b.iter_custom(|iters| $workload(iters, $num_threads, $num_cycles))
             });
         }
     };
@@ -211,6 +251,30 @@ multi_threaded_pager!(multi_threaded_pager_4_256, 4, 256);
 multi_threaded_pager!(multi_threaded_pager_4_65536, 4, 65536);
 multi_threaded_pager!(multi_threaded_pager_16_256, 16, 256);
 multi_threaded_pager!(multi_threaded_pager_16_65536, 16, 65536);
+multi_threaded_pager!(
+    multi_threaded_reused_pager_4_256,
+    4,
+    256,
+    multi_threaded_reused_pager_workload
+);
+multi_threaded_pager!(
+    multi_threaded_reused_pager_4_65536,
+    4,
+    65536,
+    multi_threaded_reused_pager_workload
+);
+multi_threaded_pager!(
+    multi_threaded_reused_pager_16_256,
+    16,
+    256,
+    multi_threaded_reused_pager_workload
+);
+multi_threaded_pager!(
+    multi_threaded_reused_pager_16_65536,
+    16,
+    65536,
+    multi_threaded_reused_pager_workload
+);
 
 criterion_group!(
     lock,
@@ -229,5 +293,9 @@ criterion_group!(
     multi_threaded_pager_4_65536,
     multi_threaded_pager_16_256,
     multi_threaded_pager_16_65536,
+    multi_threaded_reused_pager_4_256,
+    multi_threaded_reused_pager_4_65536,
+    multi_threaded_reused_pager_16_256,
+    multi_threaded_reused_pager_16_65536,
 );
 criterion_main!(lock);

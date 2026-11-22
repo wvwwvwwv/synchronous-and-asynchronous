@@ -313,7 +313,13 @@ pub(crate) trait SyncPrimitive: Sized {
 
     /// Removes an unprocessed [`WaitQueue`] entry from the wait queue.
     fn force_remove_wait_queue_entry(entry_ptr: *const Entry) {
-        let this_ref: &Self = Entry::entry_ref(entry_ptr).sync_primitive_ref();
+        let entry = Entry::entry_ref(entry_ptr);
+        let opcode = entry.opcode();
+        let is_barrier = matches!(opcode, Opcode::Barrier(_));
+        if is_barrier && entry.try_consume_result().is_some() {
+            return;
+        }
+        let this_ref: &Self = entry.sync_primitive_ref();
 
         // Remove the wait queue entry from the wait queue list.
         let mut state = this_ref.state().load(Acquire);
@@ -342,8 +348,16 @@ pub(crate) trait SyncPrimitive: Sized {
                     entry_ptr,
                 );
                 if new_state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
-                    // We need to process the wait queue if it is still locked.
-                    this_ref.process_wait_queue(new_state, head);
+                    if is_barrier {
+                        // Preserve arrivals and enqueues that raced with cancellation.
+                        #[allow(deprecated)]
+                        let _ = this_ref.state().fetch_update(Release, Relaxed, |state| {
+                            Some(state.map_addr(|addr| addr & !WaitQueue::LOCKED_FLAG))
+                        });
+                    } else {
+                        // We need to process the wait queue if it is still locked.
+                        this_ref.process_wait_queue(new_state, head);
+                    }
                 }
                 if !removed {
                     need_completion = true;
@@ -354,9 +368,8 @@ pub(crate) trait SyncPrimitive: Sized {
 
         if need_completion {
             // The entry was removed by another thread, so it will be completed.
-            let opcode = Entry::entry_ref(entry_ptr).opcode();
-            let result = Entry::entry_ref(entry_ptr).acknowledge_result_sync();
-            if result == 0 {
+            let result = entry.acknowledge_result_sync();
+            if result == 0 && !is_barrier {
                 this_ref.release_loop(this_ref.state().load(Acquire), opcode);
             }
         }

@@ -1,4 +1,5 @@
 #![deny(missing_docs, clippy::all, clippy::pedantic)]
+#![cfg_attr(feature = "loom", allow(clippy::must_use_candidate))]
 #![doc = include_str!("../README.md")]
 
 pub mod barrier;
