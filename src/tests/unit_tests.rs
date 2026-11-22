@@ -476,8 +476,13 @@ fn barrier_cancellation() {
     assert_eq!(barrier.count(Relaxed), 3);
 
     let barrier = Barrier::with_count(0);
-    let mut waiters = barrier_waiters(&barrier, 2, true, &mut cx);
-    drop(waiters.remove(0));
+    let mut waiters = barrier_waiters(&barrier, 1, true, &mut cx);
+    let calls = std::cell::Cell::new(0);
+    let mut waiting = Box::pin(barrier.wait_async_with(|| calls.set(calls.get() + 1)));
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(calls.get(), 1);
+    drop(waiting);
     assert_eq!(barrier.count(Relaxed), 0);
     assert!(waiters[0].as_mut().poll(&mut cx).is_pending());
 }

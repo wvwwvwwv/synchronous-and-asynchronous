@@ -23,8 +23,8 @@ use crate::wait_queue::{Entry, WaitQueue};
 /// The barrier can be reused for successive rounds. Release does not guarantee simultaneous
 /// execution. A barrier with a count of zero never completes a wait.
 ///
-/// Cancelling [`Future`] for a queued arrival reduces the number of arrivals required by subsequent
-/// rounds.
+/// Cancelling the [`Future`] for a queued arrival reduces the number of arrivals required by
+/// subsequent rounds.
 pub struct Barrier {
     /// [`Barrier`] state.
     state: AtomicPtr<()>,
@@ -135,14 +135,14 @@ impl Barrier {
     /// assert_eq!(waits.get(), 1);
     /// ```
     #[inline]
-    pub async fn wait_async_with<F: FnOnce()>(&self, mut begin_wait: F) -> bool {
+    pub async fn wait_async_with<F: FnOnce()>(&self, begin_wait: F) -> bool {
+        let mut begin_wait = Some(begin_wait);
         let mut pinned_pager = pin!(Pager::default());
         loop {
             pinned_pager
                 .wait_queue()
                 .construct(self, Opcode::Barrier(false), false);
-            if let Some(returned) = self.count_down(&mut pinned_pager, false, begin_wait) {
-                begin_wait = returned;
+            if self.count_down(&mut pinned_pager, false, &mut begin_wait) {
                 let result = pinned_pager.poll_async().await.unwrap_or(false);
                 debug_assert!(!result);
             } else {
@@ -186,14 +186,14 @@ impl Barrier {
     /// assert!(!wait);
     /// ```
     #[inline]
-    pub fn wait_sync_with<F: FnOnce()>(&self, mut begin_wait: F) -> bool {
+    pub fn wait_sync_with<F: FnOnce()>(&self, begin_wait: F) -> bool {
+        let mut begin_wait = Some(begin_wait);
         let mut pinned_pager = pin!(Pager::default());
         loop {
             pinned_pager
                 .wait_queue()
                 .construct(self, Opcode::Barrier(false), true);
-            if let Some(returned) = self.count_down(&mut pinned_pager, true, begin_wait) {
-                begin_wait = returned;
+            if self.count_down(&mut pinned_pager, true, &mut begin_wait) {
                 let result = pinned_pager.poll_sync().unwrap_or(false);
                 debug_assert!(!result);
             } else {
@@ -204,14 +204,14 @@ impl Barrier {
 
     /// Counts down the barrier counter.
     ///
-    /// Returns the wait callback if it needs to be retried.
+    /// Returns `true` if the task must retry after waiting for a round reset.
     #[inline]
     fn count_down<F: FnOnce()>(
         &self,
         pager: &mut Pin<&mut Pager<Self>>,
         is_sync: bool,
-        begin_wait: F,
-    ) -> Option<F> {
+        begin_wait: &mut Option<F>,
+    ) -> bool {
         let mut state = self.state.load(Acquire);
         let wait_queue = pager.wait_queue();
         loop {
@@ -225,7 +225,10 @@ impl Barrier {
                 // The counter cannot be decremented; therefore, wait for the counter to be reset.
                 wait_queue.construct(self, Opcode::Barrier(true), is_sync);
                 if self.try_push_wait_queue_entry(pager.wait_queue(), state, |_| false) {
-                    return Some(begin_wait);
+                    if let Some(begin_wait) = begin_wait.take() {
+                        begin_wait();
+                    }
+                    return true;
                 }
                 state = self.state.load(Acquire);
             } else if count == 1 {
@@ -290,7 +293,7 @@ impl Barrier {
 
                         // `1` means that the task is the last one to count down the barrier.
                         Entry::set_result(wait_queue.entry_ptr(), 1);
-                        return None;
+                        return false;
                     }
                     Err(new_state) => state = new_state,
                 }
@@ -313,8 +316,10 @@ impl Barrier {
                     Ok(_) => {
                         // The entry cannot be dropped until the result is acknowledged.
                         Entry::entry_ref(wait_queue.entry_ptr()).set_pollable();
-                        begin_wait();
-                        return None;
+                        if let Some(begin_wait) = begin_wait.take() {
+                            begin_wait();
+                        }
+                        return false;
                     }
                     Err(new_state) => state = new_state,
                 }

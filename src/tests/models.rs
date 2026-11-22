@@ -129,50 +129,68 @@ fn lock_poison() {
 
 #[test]
 fn barrier() {
-    loom::model(|| {
-        let barrier = Arc::new(Barrier::with_count(2));
-        let check = Arc::new(AtomicBool::new(false));
+    for is_sync in [false, true] {
+        loom::model(move || {
+            let barrier = Arc::new(Barrier::with_count(2));
+            let check = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
 
-        let barrier_clone = barrier.clone();
-        let check_clone = check.clone();
-        let thread = spawn(move || {
-            if barrier_clone.wait_sync() {
-                assert!(!check_clone.swap(true, Relaxed));
+            let barrier_clone = barrier.clone();
+            let check_clone = check.clone();
+            let calls_clone = calls.clone();
+            let thread = spawn(move || {
+                if barrier_clone.wait_sync() {
+                    assert!(!check_clone.swap(true, Relaxed));
+                }
+                let begin_wait = || {
+                    calls_clone.fetch_add(1, Relaxed);
+                };
+                if is_sync {
+                    barrier_clone.wait_sync_with(begin_wait);
+                } else {
+                    let mut next = pin!(barrier_clone.wait_async_with(begin_wait));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    while next.as_mut().poll(&mut cx).is_pending() {
+                        assert_eq!(calls_clone.load(Relaxed), 1);
+                        yield_now();
+                    }
+                }
+            });
+
+            if barrier.wait_sync() {
+                assert!(!check.swap(true, Relaxed));
             }
-            barrier_clone.wait_sync();
+            barrier.wait_sync();
+            assert!(thread.join().is_ok());
+            assert!(check.load(Relaxed));
+            assert!(calls.load(Relaxed) <= 1);
         });
-
-        if barrier.wait_sync() {
-            assert!(!check.swap(true, Relaxed));
-        }
-        barrier.wait_sync();
-        assert!(thread.join().is_ok());
-        assert!(check.load(Relaxed));
-    });
+    }
 }
 
 #[test]
 fn barrier_cancel_next_round() {
     loom::model(|| {
         let barrier = Arc::new(Barrier::with_count(2));
-        let arrived = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
         let thread = {
             let barrier = barrier.clone();
-            let arrived = arrived.clone();
+            let calls = calls.clone();
             spawn(move || {
                 barrier.wait_sync();
                 let mut next = Box::pin(barrier.wait_async_with(|| {
-                    arrived.store(true, std::sync::atomic::Ordering::Release);
+                    calls.fetch_add(1, Relaxed);
                 }));
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(next.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(calls.load(Relaxed), 1);
                 drop(next);
             })
         };
         barrier.wait_sync();
         thread.join().unwrap();
-        let expected = 2 - usize::from(arrived.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(barrier.count(Relaxed), expected);
+        let expected = barrier.count(Relaxed);
+        assert!(expected == 1 || expected == 2);
         let mut cx = Context::from_waker(Waker::noop());
         let mut first = Box::pin(barrier.wait_async());
         if expected == 1 {
