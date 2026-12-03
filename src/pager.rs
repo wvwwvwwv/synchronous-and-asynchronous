@@ -188,7 +188,7 @@ impl<'s, S: SyncResult> Pager<'s, S> {
 
     /// Returns a reference to the wait queue entry.
     #[inline]
-    pub(crate) fn wait_queue(&self) -> Pin<&WaitQueue> {
+    pub(crate) const fn wait_queue(&self) -> Pin<&WaitQueue> {
         WaitQueue::pin_ptr(self.wait_queue.get())
     }
 }

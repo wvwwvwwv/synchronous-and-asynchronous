@@ -344,7 +344,7 @@ impl Entry {
 
     /// Returns a reference to the [`Entry`].
     #[inline]
-    pub(crate) fn entry_ref<'e>(entry_ptr: *const Entry) -> &'e Entry {
+    pub(crate) const fn entry_ref<'e>(entry_ptr: *const Entry) -> &'e Entry {
         unsafe { &(*entry_ptr) }
     }
 
