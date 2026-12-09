@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.6
+
+* More const functions.
+
 ## 5.6.5
 
 * Fix `Barrier` future cancellation behavior.
