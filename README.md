@@ -1,6 +1,7 @@
 # Synchronous and Asynchronous Synchronization Primitives
 
 [![Cargo](https://img.shields.io/crates/v/saa)](https://crates.io/crates/saa)
+[![SAA](https://github.com/wvwwvwwv/synchronous-and-asynchronous/actions/workflows/saa.yml/badge.svg)](https://github.com/wvwwvwwv/synchronous-and-asynchronous/actions/workflows/saa.yml)
 ![Crates.io](https://img.shields.io/crates/l/saa)
 
 Word-sized low-level synchronization primitives providing both asynchronous and synchronous interfaces.
@@ -262,4 +263,4 @@ Using synchronous methods in an asynchronous context may lead to deadlocks. Cons
 
 In this example, `task-0` has logically acquired a shared lock after `task-2` releases it; however, it may remain in the task queue indefinitely depending on the task scheduling policy.
 
-## [Changelog](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/src/branch/main/CHANGELOG.md)
+## [Changelog](CHANGELOG.md)
