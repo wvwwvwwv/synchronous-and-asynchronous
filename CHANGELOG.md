@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.7
+
+* Exclude benchmark tests from the package.
+
 ## 5.6.6
 
 * More const functions.
