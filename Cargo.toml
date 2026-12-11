@@ -3,16 +3,13 @@ name = "saa"
 description = "Word-sized low-level synchronization primitives providing both asynchronous and synchronous interfaces."
 documentation = "https://docs.rs/saa"
 version = "5.6.6"
-authors = ["wvwwvwwv <wvwwvwwv@proton.me>"]
+authors = ["wvwwvwwv <wvwwvwwv@me.com>"]
 edition = "2024"
 rust-version = "1.85.0"
 repository = "https://github.com/wvwwvwwv/synchronous-and-asynchronous"
 license = "Apache-2.0"
 categories = ["asynchronous", "concurrency", "data-structures"]
 keywords = ["async", "concurrency", "mutex", "synchronization"]
-
-[workspace]
-members = [".", "examples"]
 
 [dependencies]
 lock_api = { version = "0.4", optional = true }

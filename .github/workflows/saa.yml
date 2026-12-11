@@ -24,9 +24,7 @@ jobs:
       - run: rustup default ${{ matrix.rust }}
       - run: |
           cargo test
-          cargo test -p examples
           cargo test --release
-          cargo test --release -p examples
 
   test-32-bit:
     name: 32-bit
@@ -41,7 +39,6 @@ jobs:
           rustup target add i686-unknown-linux-gnu
       - run: |
           cargo test --target i686-unknown-linux-gnu
-          cargo test --target i686-unknown-linux-gnu -p examples
 
   linter:
     runs-on: ubuntu-latest
@@ -53,11 +50,9 @@ jobs:
           rustup component add rustfmt clippy
       - run: |
           cargo fmt --check
-          cargo fmt -p examples --check
           cargo clippy --all
           cargo clippy -p saa --all-targets --features lock_api -- -D warnings
           cargo clippy -p saa --all-targets --all-features -- -D warnings
-          cargo clippy -p examples --all
           cargo test --features lock_api
           cargo doc --document-private-items
 
