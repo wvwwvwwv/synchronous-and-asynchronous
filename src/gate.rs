@@ -15,7 +15,7 @@ use loom::sync::atomic::AtomicPtr;
 use crate::opcode::Opcode;
 use crate::pager::SyncResult;
 use crate::sync_primitive::SyncPrimitive;
-use crate::wait_queue::{Entry, WaitQueue};
+use crate::wait_queue::{Completion, Entry, WaitQueue};
 use crate::{Pager, pager};
 
 /// [`Gate`] is a synchronization primitive that blocks tasks from entering a critical section until
@@ -560,11 +560,14 @@ impl Gate {
                 let anchor_ptr = WaitQueue::to_anchor_ptr(value);
                 if !anchor_ptr.is_null() {
                     let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
-                    Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {
-                        Entry::set_result(entry_ptr, result);
-                        count += 1;
-                        false
-                    });
+                    let (async_entries, resolved) = Entry::complete_sync(tail_entry_ptr, result);
+                    count = resolved;
+                    if !async_entries.is_null() {
+                        let completion = pin!(Completion::new(result));
+                        completion.as_ref().prepare(async_entries);
+                        completion.as_ref().start();
+                        completion.as_ref().finish();
+                    }
                 }
                 (prev_state, count)
             }
@@ -631,6 +634,7 @@ impl SyncPrimitive for Gate {
     #[inline]
     fn drop_wait_queue_entry(entry_ptr: *const Entry) {
         let entry_ref = Entry::entry_ref(entry_ptr);
+        entry_ref.help_completion();
         if entry_ref.try_consume_result().is_none() {
             let this_ref: &Self = Entry::entry_ref(entry_ptr).sync_primitive_ref();
             this_ref.wake_all(None, Some(Error::SpuriousFailure));

@@ -1,7 +1,7 @@
 //! [`Lock`] is a low-level locking primitive for both synchronous and asynchronous operations.
 
 use std::fmt;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::ptr::{null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
@@ -14,7 +14,7 @@ use crate::Pager;
 use crate::opcode::Opcode;
 use crate::pager::{self, SyncResult};
 use crate::sync_primitive::SyncPrimitive;
-use crate::wait_queue::{Entry, WaitQueue};
+use crate::wait_queue::{Completion, Entry, WaitQueue};
 
 /// [`Lock`] is a low-level locking primitive for both synchronous and asynchronous operations.
 ///
@@ -921,10 +921,14 @@ impl Lock {
                     let anchor_ptr = WaitQueue::to_anchor_ptr(prev_state);
                     if !anchor_ptr.is_null() {
                         let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
-                        Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {
-                            Entry::set_result(entry_ptr, Self::POISONED);
-                            false
-                        });
+                        let (async_entries, _) =
+                            Entry::complete_sync(tail_entry_ptr, Self::POISONED);
+                        if !async_entries.is_null() {
+                            let completion = pin!(Completion::new(Self::POISONED));
+                            completion.as_ref().prepare(async_entries);
+                            completion.as_ref().start();
+                            completion.as_ref().finish();
+                        }
                     }
 
                     return true;

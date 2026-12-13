@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.7 
+
+* Fix `Future` cancellation deadlocks when a waker notification or `Waker::drop` cancels another waiter.
+
 ## 5.6.6
 
 * More const functions.

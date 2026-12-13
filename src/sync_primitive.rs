@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use loom::sync::atomic::AtomicPtr;
 
 use crate::opcode::Opcode;
-use crate::wait_queue::{Entry, WaitQueue};
+use crate::wait_queue::{Completion, Entry, WaitQueue};
 
 /// Defines base operations for synchronization primitives.
 pub(crate) trait SyncPrimitive: Sized {
@@ -129,7 +129,9 @@ pub(crate) trait SyncPrimitive: Sized {
     /// The tail entry of the wait queue is either reset or stays the same.
     ///
     /// Reuses a head found during cancellation while the queue is locked.
+    #[allow(clippy::too_many_lines)]
     fn process_wait_queue(&self, mut state: *mut (), mut head_entry_ptr: *const Entry) {
+        let mut async_entries: *const Entry = null();
         let mut unlocked = false;
         while !unlocked {
             debug_assert_eq!(
@@ -231,10 +233,43 @@ pub(crate) trait SyncPrimitive: Sized {
                     .map_addr(|addr| addr + transferred);
             }
 
-            Entry::iter_forward(resolved_entry_ptr, false, |entry_ptr, _next_entry| {
-                Entry::set_result(entry_ptr, 0);
+            let (mut async_head, mut async_tail): (*const Entry, *const Entry) = (null(), null());
+            let mut tail_skipped = false;
+            Entry::iter_forward(resolved_entry_ptr, false, |entry_ptr, _| {
+                let entry = Entry::entry_ref(entry_ptr);
+                if entry.is_sync() {
+                    // Synchronous entries can be signalled immediately.
+                    Entry::set_result(entry_ptr, 0);
+                    tail_skipped = true;
+                } else {
+                    if async_tail.is_null() {
+                        async_head = entry_ptr;
+                    } else if tail_skipped {
+                        let anchor =
+                            unsafe { (*Entry::to_wait_queue_ptr(entry_ptr)).anchor_ptr().0 };
+                        Entry::entry_ref(async_tail).update_next_entry_anchor_ptr(anchor);
+                    }
+                    async_tail = entry_ptr;
+                    tail_skipped = false;
+                }
                 false
             });
+            if !async_tail.is_null() {
+                let anchor = if async_entries.is_null() {
+                    null()
+                } else {
+                    unsafe { (*Entry::to_wait_queue_ptr(async_entries)).anchor_ptr().0 }
+                };
+                Entry::entry_ref(async_tail).update_next_entry_anchor_ptr(anchor);
+                async_entries = async_head;
+            }
+        }
+
+        if !async_entries.is_null() {
+            let completion = pin!(Completion::new(0));
+            completion.as_ref().prepare(async_entries);
+            completion.as_ref().start();
+            completion.as_ref().finish();
         }
     }
 
@@ -312,66 +347,61 @@ pub(crate) trait SyncPrimitive: Sized {
     }
 
     /// Removes an unprocessed [`WaitQueue`] entry from the wait queue.
+    ///
+    /// Releases any resources the [`Entry`] accidentally acquired if it is not a barrier.
     fn force_remove_wait_queue_entry(entry_ptr: *const Entry) {
         let entry = Entry::entry_ref(entry_ptr);
         let opcode = entry.opcode();
         let is_barrier = matches!(opcode, Opcode::Barrier(_));
-        if is_barrier && entry.try_consume_result().is_some() {
-            return;
-        }
         let this_ref: &Self = entry.sync_primitive_ref();
 
-        // Remove the wait queue entry from the wait queue list.
-        let mut state = this_ref.state().load(Acquire);
-        let mut need_completion = false;
-        loop {
-            if state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
-                // Another thread is processing the wait queue.
-                state = WaitQueue::spin_until(
-                    || this_ref.state().load(Acquire),
-                    |state| state.addr() & WaitQueue::LOCKED_FLAG != WaitQueue::LOCKED_FLAG,
-                );
-            } else if state.addr() & WaitQueue::ADDR_MASK == 0 {
-                // The wait queue is empty.
-                need_completion = true;
-                break;
-            } else if let Err(new_state) = this_ref.state().compare_exchange(
-                state,
-                state.map_addr(|addr| addr | WaitQueue::LOCKED_FLAG),
-                AcqRel,
-                Acquire,
-            ) {
-                state = new_state;
-            } else {
-                let (new_state, removed, head) = this_ref.remove_wait_queue_entry(
-                    state.map_addr(|addr| addr | WaitQueue::LOCKED_FLAG),
-                    entry_ptr,
-                );
-                if new_state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
-                    if is_barrier {
-                        // Preserve arrivals and enqueues that raced with cancellation.
-                        #[allow(deprecated)]
-                        let _ = this_ref.state().fetch_update(Release, Relaxed, |state| {
-                            Some(state.map_addr(|addr| addr & !WaitQueue::LOCKED_FLAG))
-                        });
-                    } else {
-                        // We need to process the wait queue if it is still locked.
-                        this_ref.process_wait_queue(new_state, head);
-                    }
-                }
-                if !removed {
-                    need_completion = true;
-                }
-                break;
+        let result = loop {
+            entry.help_completion();
+            if let Some(result) = entry.try_consume_result() {
+                break result;
             }
-        }
 
-        if need_completion {
-            // The entry was removed by another thread, so it will be completed.
-            let result = entry.acknowledge_result_sync();
-            if result == 0 && !is_barrier {
-                this_ref.release_loop(this_ref.state().load(Acquire), opcode);
+            let state = this_ref.state().load(Acquire);
+            if state.addr() & WaitQueue::ADDR_MASK == 0 {
+                // Already detached, possibly before its completion context was published.
+                break entry.acknowledge_result_sync();
             }
+            if state.addr() & WaitQueue::LOCKED_FLAG != 0 {
+                WaitQueue::spin_until(
+                    || this_ref.state().load(Acquire),
+                    |state| state.addr() & WaitQueue::LOCKED_FLAG == 0,
+                );
+                continue;
+            }
+
+            let locked = state.map_addr(|addr| addr | WaitQueue::LOCKED_FLAG);
+            if this_ref
+                .state()
+                .compare_exchange(state, locked, AcqRel, Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let (state, removed, head) = this_ref.remove_wait_queue_entry(locked, entry_ptr);
+            if state.addr() & WaitQueue::LOCKED_FLAG != 0 {
+                if is_barrier {
+                    #[allow(deprecated)]
+                    let _ = this_ref.state().fetch_update(Release, Relaxed, |state| {
+                        Some(state.map_addr(|addr| addr & !WaitQueue::LOCKED_FLAG))
+                    });
+                } else {
+                    this_ref.process_wait_queue(state, head);
+                }
+            }
+            if removed {
+                return;
+            }
+            // Not in the queue: finish the detached entry before its owner can reclaim it.
+            break entry.acknowledge_result_sync();
+        };
+
+        if result == 0 && !is_barrier {
+            this_ref.release_loop(this_ref.state().load(Acquire), opcode);
         }
     }
 }

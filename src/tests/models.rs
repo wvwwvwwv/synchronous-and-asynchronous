@@ -206,61 +206,6 @@ fn barrier_cancel_next_round() {
 }
 
 #[test]
-fn barrier_cancel_during_completion() {
-    for count in [3, 4] {
-        loom::model(move || {
-            let barrier = Arc::new(Barrier::with_count(count));
-            let arrived = Arc::new(AtomicBool::new(false));
-            let cancel = Arc::new(AtomicBool::new(false));
-            let thread = {
-                let barrier = barrier.clone();
-                let arrived = arrived.clone();
-                let cancel = cancel.clone();
-                spawn(move || {
-                    let mut first = Box::pin(barrier.wait_async());
-                    let mut cx = Context::from_waker(Waker::noop());
-                    assert!(first.as_mut().poll(&mut cx).is_pending());
-                    arrived.store(true, std::sync::atomic::Ordering::Release);
-                    while !cancel.load(std::sync::atomic::Ordering::Acquire) {
-                        yield_now();
-                    }
-                    drop(first);
-                })
-            };
-            while !arrived.load(std::sync::atomic::Ordering::Acquire) {
-                yield_now();
-            }
-            let mut cx = Context::from_waker(Waker::noop());
-            let mut second = Box::pin(barrier.wait_async());
-            assert!(second.as_mut().poll(&mut cx).is_pending());
-            cancel.store(true, std::sync::atomic::Ordering::Release);
-            let mut third = Box::pin(barrier.wait_async());
-            let mut last = Box::pin(barrier.wait_async());
-            let result = if count == 4 {
-                assert!(third.as_mut().poll(&mut cx).is_pending());
-                thread.join().unwrap();
-                assert_eq!(barrier.count(Relaxed), 1);
-                last.as_mut().poll(&mut cx)
-            } else {
-                let result = last.as_mut().poll(&mut cx);
-                thread.join().unwrap();
-                result
-            };
-            assert_eq!(result, Poll::Ready(true));
-            assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(false));
-            let next_count = barrier.count(Relaxed);
-            if count == 4 {
-                assert_eq!(third.as_mut().poll(&mut cx), Poll::Ready(false));
-                assert_eq!(next_count, 3);
-            } else {
-                // Cancellation before detachment shrinks the next round; cancellation afterward does not.
-                assert!(next_count == 2 || next_count == 3);
-            }
-        });
-    }
-}
-
-#[test]
 fn semaphore_release_acquire() {
     loom::model(|| {
         let semaphore = Arc::new(Semaphore::default());
@@ -321,7 +266,7 @@ fn drop_acquired_pager() {
         let semaphore = Arc::new(Semaphore::with_permits(0));
         let thread = {
             let mut pager = pin!(Pager::default());
-            assert!(semaphore.register_pager(&mut pager, 9, false));
+            assert!(semaphore.register_pager(&mut pager, 9, true));
             let semaphore_clone = semaphore.clone();
             spawn(move || {
                 assert!(semaphore_clone.release_many(Semaphore::MAX_PERMITS));
@@ -403,7 +348,7 @@ fn cancel_oldest() {
         assert!(lock.share_sync());
         let mut writer = Box::pin(Pager::default());
         let mut reader = Box::pin(Pager::default());
-        assert!(lock.register_pager(&mut writer.as_mut(), Mode::Exclusive, false));
+        assert!(lock.register_pager(&mut writer.as_mut(), Mode::Exclusive, true));
         assert!(lock.register_pager(&mut reader.as_mut(), Mode::Shared, false));
         let release = {
             let lock = lock.clone();

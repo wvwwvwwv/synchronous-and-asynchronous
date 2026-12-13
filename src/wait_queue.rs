@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::ptr::{from_ref, null, null_mut};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 #[cfg(not(feature = "loom"))]
-use std::sync::atomic::{AtomicPtr, AtomicU16};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicUsize};
 use std::task::{Context, Poll, Waker};
 #[cfg(not(feature = "loom"))]
 use std::thread::{Thread, current, park, yield_now};
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "loom")]
 use loom::hint::spin_loop;
 #[cfg(feature = "loom")]
-use loom::sync::atomic::{AtomicPtr, AtomicU16};
+use loom::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicUsize};
 #[cfg(feature = "loom")]
 use loom::thread::{Thread, current, park, yield_now};
 
@@ -77,12 +77,43 @@ pub(crate) struct Entry {
     offset: u16,
 }
 
-/// Monitors the result.
+/// A stack-allocated completion cursor for a detached list of [`WaitQueue`] entries.
+///
+/// Cancellation borrows a [`Completion`] through an entry and can finish the remaining list. Its
+/// cursor advances before an entry is finalized; thus, helpers never revisit an entry that its
+/// owner may already have acknowledged.
+#[derive(Default)]
+pub(crate) struct Completion {
+    /// First entry that has yet to be finalized.
+    cursor: AtomicPtr<Entry>,
+    /// Cursor lock and the number of outstanding helpers.
+    ///
+    /// The owner keeps the [`Completion`] alive until it becomes `0`.
+    lock: AtomicUsize,
+    /// Flag indicating whether state updates have finished and helpers may complete entries.
+    ready: AtomicBool,
+    /// Result for every entry in the list.
+    result: u8,
+    /// [`Completion`] must not move after preparation.
+    _pinned: PhantomPinned,
+}
+
+/// Monitors a result.
 enum Monitor {
     /// Monitors asynchronously.
     Async(UnsafeCell<Option<Waker>>),
     /// Monitors synchronously.
     Sync(UnsafeCell<Option<Thread>>),
+}
+
+/// Notifies a result.
+enum Notification {
+    /// [`Monitor`] was not installed.
+    None,
+    /// Notifies of a result through a [`Waker`].
+    Async(Waker),
+    /// Notifies of a result through a [`Thread`].
+    Sync(Thread),
 }
 
 /// Static assertions.
@@ -91,12 +122,6 @@ const _ENTRY_ALIGN_ASSERT: () = assert!(align_of::<Entry>() == 8);
 const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_ALIGNMENT / 2);
 
 impl WaitQueue {
-    /// Maximum spin duration before waiting.
-    #[cfg(not(feature = "loom"))]
-    pub(crate) const SPIN_DURATION: Duration = Duration::from_micros(32);
-    #[cfg(feature = "loom")]
-    pub(crate) const SPIN_DURATION: Duration = Duration::ZERO;
-
     /// Virtual alignment of the wait queue.
     #[cfg(not(feature = "loom"))]
     pub(crate) const VIRTUAL_ALIGNMENT: usize = 128;
@@ -266,9 +291,49 @@ impl WaitQueue {
     /// Spins for a fixed amount of time until the condition is met.
     #[cold]
     #[inline(never)]
-    pub(crate) fn spin_until<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(
+    pub(crate) fn spin_until<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(pred: P, check: C) -> R {
+        Self::spin_until_for(pred, check, Duration::from_micros(32), 2048, 32)
+    }
+
+    /// Waits until the condition is met.
+    #[inline]
+    pub(crate) fn wait_until<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(
         mut pred: P,
         mut check: C,
+    ) -> R {
+        loop {
+            let result = pred();
+            if check(&result) {
+                return result;
+            }
+            if !cfg!(feature = "loom") {
+                let mut ready = false;
+                let result = Self::spin_until_for(
+                    &mut pred,
+                    |result| {
+                        ready = check(result);
+                        ready
+                    },
+                    Duration::from_micros(1),
+                    16,
+                    16,
+                );
+                if ready {
+                    return result;
+                }
+            }
+            yield_now();
+        }
+    }
+
+    /// Spins with a bounded backoff.
+    #[inline]
+    fn spin_until_for<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(
+        mut pred: P,
+        mut check: C,
+        duration: Duration,
+        max_spin_count: usize,
+        timer_start_count: usize,
     ) -> R {
         let mut spin_count = 2;
         let mut timer_start: Option<Instant> = None;
@@ -278,16 +343,15 @@ impl WaitQueue {
             }
             let result = pred();
             if check(&result)
-                || timer_start
-                    .as_ref()
-                    .is_some_and(|t| t.elapsed() > Self::SPIN_DURATION)
+                || timer_start.as_ref().is_some_and(|t| t.elapsed() > duration)
                 || cfg!(feature = "loom")
             {
                 return result;
             }
-            spin_count = (spin_count * 2).min(2048);
-            if spin_count == 32 {
-                timer_start.replace(Instant::now());
+            spin_count = (spin_count * 2).min(max_spin_count);
+            if spin_count == timer_start_count && timer_start.is_none() {
+                // At the cap, every following batch has this size: do not restart the timer.
+                timer_start = Some(Instant::now());
             }
         }
     }
@@ -341,6 +405,12 @@ impl Entry {
 
     /// Indicates that a result is finalized.
     const RESULT_FINALIZED: u16 = 1_u16 << (u8::BITS + 2);
+
+    /// Indicates that `prev_entry_ptr` points to a pinned [`Completion`].
+    const COMPLETION_SET: u16 = 1_u16 << (u8::BITS + 3);
+
+    /// Indicates that a [`Completion`] is borrowed for cooperative [`Entry`] list processing.
+    const COMPLETION_BORROWED: u16 = 1_u16 << (u8::BITS + 4);
 
     /// Returns a reference to the [`Entry`].
     #[inline]
@@ -400,6 +470,12 @@ impl Entry {
     pub(crate) fn update_prev_entry_ptr(&self, prev_entry_ptr: *const Self) {
         self.prev_entry_ptr
             .store(prev_entry_ptr.cast_mut(), Release);
+    }
+
+    /// Indicates whether the entry is monitored synchronously.
+    #[inline]
+    pub(crate) const fn is_sync(&self) -> bool {
+        matches!(&self.monitor, Monitor::Sync(_))
     }
 
     /// Returns the operation code.
@@ -478,55 +554,79 @@ impl Entry {
         }
     }
 
-    /// Sets the result for the entry.
+    /// Finalizes synchronous entries and returns the remaining asynchronous list and total count.
+    pub(crate) fn complete_sync(head: *const Self, result: u8) -> (*const Self, usize) {
+        let (mut async_head, mut async_tail): (*const Self, *const Self) = (null(), null());
+        let mut skipped_sync = false;
+        let mut count = 0;
+        Self::iter_forward(head, false, |entry_ptr, _| {
+            count += 1;
+            let entry = Self::entry_ref(entry_ptr);
+            if entry.is_sync() {
+                Self::set_result(entry_ptr, result);
+                skipped_sync = true;
+            } else {
+                if async_tail.is_null() {
+                    async_head = entry_ptr;
+                } else if skipped_sync {
+                    let anchor = unsafe { (*Self::to_wait_queue_ptr(entry_ptr)).anchor_ptr().0 };
+                    Self::entry_ref(async_tail).update_next_entry_anchor_ptr(anchor);
+                }
+                async_tail = entry_ptr;
+                skipped_sync = false;
+            }
+            false
+        });
+        if !async_tail.is_null() && skipped_sync {
+            Self::entry_ref(async_tail).update_next_entry_anchor_ptr(null());
+        }
+        (async_head, count)
+    }
+
+    /// Sets the result for a single entry and then notifies its monitor.
     #[inline]
     pub(crate) fn set_result(entry_ptr: *const Self, result: u8) {
-        unsafe {
-            (*entry_ptr).pollable.store(true, Release);
-            let mut state = (*entry_ptr).state.load(Acquire);
-            loop {
-                debug_assert_eq!(state & Self::RESULT_SET, 0);
-                debug_assert_eq!(state & Self::RESULT_FINALIZED, 0);
+        Self::finalize_result(entry_ptr, result).notify();
+    }
 
-                // Once the result is set, a waker cannot be set.
-                match (*entry_ptr).state.compare_exchange_weak(
-                    state,
-                    (state | Self::RESULT_SET) | u16::from(result),
-                    AcqRel,
-                    Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(new_state) => state = new_state,
-                }
-            }
+    /// Helps complete processing of a detached [`Entry`] list.
+    pub(crate) fn help_completion(&self) {
+        struct CompletionBorrow<'a>(&'a Completion);
 
-            if state & Self::WAKER_SET == Self::WAKER_SET {
-                // A waker had been set before the result was set.
-                match &(*entry_ptr).monitor {
-                    Monitor::Async(waker) => {
-                        if let Some(waker) = (*waker.get()).take() {
-                            (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
-
-                            // Notification failure must not interrupt completion of other entries.
-                            Self::contain_unwind(|| waker.wake_by_ref());
-                            Self::contain_unwind(|| drop(waker));
-                        }
-                    }
-                    Monitor::Sync(thread) => {
-                        if let Some(thread) = (*thread.get()).take() {
-                            (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
-
-                            // `std::thread::Thread` uses a platform-dependent `Mutex` that is one
-                            // level lower than `std::sync::Mutex`, which does not contain any heap
-                            // allocation code, so this should practically be infallible.
-                            Self::contain_unwind(|| thread.unpark());
-                        }
-                    }
-                }
-            } else {
-                (*entry_ptr).state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
+        impl Drop for CompletionBorrow<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.lock.fetch_sub(2, Release);
             }
         }
+
+        let mut state = self.state.load(Acquire);
+        loop {
+            if state & Self::COMPLETION_SET == 0
+                || state & (Self::RESULT_SET | Self::COMPLETION_BORROWED) != 0
+            {
+                return;
+            }
+            match self.state.compare_exchange_weak(
+                state,
+                state | Self::COMPLETION_BORROWED,
+                AcqRel,
+                Acquire,
+            ) {
+                Ok(_) => break,
+                Err(new_state) => state = new_state,
+            }
+        }
+
+        // `COMPLETION_BORROWED` pins the `Completion`; the entry cannot be finalized when pinned.
+        let completion = unsafe { &*self.prev_entry_ptr.load(Relaxed).cast::<Completion>() };
+        completion.lock.fetch_add(2, Relaxed);
+        let borrowed = CompletionBorrow(completion);
+        self.state.fetch_and(!Self::COMPLETION_BORROWED, Release);
+
+        // Wait until the `Completion` is ready.
+        WaitQueue::wait_until(|| borrowed.0.ready.load(Acquire), |ready| *ready);
+        borrowed.0.complete();
     }
 
     /// Polls the result, synchronously.
@@ -544,12 +644,14 @@ impl Entry {
     /// Gets the result once available, blocking the current thread until it is acknowledged.
     #[inline]
     pub(crate) fn acknowledge_result_sync(&self) -> u8 {
-        loop {
-            if let Some(result) = self.try_consume_result() {
-                return result;
-            }
-            yield_now();
-        }
+        WaitQueue::wait_until(
+            || {
+                self.help_completion();
+                self.try_consume_result()
+            },
+            Option::is_some,
+        )
+        .expect("the acknowledged result must be ready")
     }
 
     /// Tries to get the result and acknowledges it.
@@ -564,6 +666,53 @@ impl Entry {
             return u8::try_from(state & ((1_u16 << u8::BITS) - 1)).ok();
         }
         None
+    }
+
+    /// Finalizes an [`Entry`] with the supplied result.
+    fn finalize_result(entry_ptr: *const Self, result: u8) -> Notification {
+        let entry = Self::entry_ref(entry_ptr);
+        entry.pollable.store(true, Release);
+        let mut state = entry.state.load(Acquire);
+        loop {
+            debug_assert_eq!(state & Self::RESULT_SET, 0);
+            debug_assert_eq!(state & Self::RESULT_FINALIZED, 0);
+            if state & Self::COMPLETION_BORROWED != 0 {
+                state = WaitQueue::wait_until(
+                    || entry.state.load(Acquire),
+                    |state| state & Self::COMPLETION_BORROWED == 0,
+                );
+                continue;
+            }
+            match entry.state.compare_exchange_weak(
+                state,
+                state | Self::RESULT_SET | u16::from(result),
+                AcqRel,
+                Acquire,
+            ) {
+                Ok(_) => break,
+                Err(new_state) => state = new_state,
+            }
+        }
+
+        // `RESULT_SET` prevents access to both `Completion` and `Monitor`.
+        let notification = if state & Self::WAKER_SET != 0 {
+            unsafe {
+                match &entry.monitor {
+                    Monitor::Async(waker) => (*waker.get())
+                        .take()
+                        .map_or(Notification::None, Notification::Async),
+                    Monitor::Sync(thread) => (*thread.get())
+                        .take()
+                        .map_or(Notification::None, Notification::Sync),
+                }
+            }
+        } else {
+            Notification::None
+        };
+        entry.state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
+
+        // No entry access is permitted afterwards; this `Entry` may already have been freed.
+        notification
     }
 
     /// Contains a callback panic and safely drops the panic payload.
@@ -683,6 +832,111 @@ impl Entry {
     }
 }
 
+impl Completion {
+    /// Creates a new [`Completion`].
+    #[cfg(not(feature = "loom"))]
+    #[inline]
+    pub(crate) const fn new(result: u8) -> Self {
+        Self {
+            cursor: AtomicPtr::new(null_mut()),
+            lock: AtomicUsize::new(0),
+            ready: AtomicBool::new(false),
+            result,
+            _pinned: PhantomPinned,
+        }
+    }
+
+    /// Creates a new [`Completion`].
+    #[cfg(feature = "loom")]
+    #[inline]
+    pub(crate) fn new(result: u8) -> Self {
+        Self {
+            cursor: AtomicPtr::new(null_mut()),
+            lock: AtomicUsize::new(0),
+            ready: AtomicBool::new(false),
+            result,
+            _pinned: PhantomPinned,
+        }
+    }
+
+    /// Associates a detached [`Entry`] list with this [`Completion`].
+    ///
+    /// `prev_entry_ptr` is unused once detached and stores a pointer to this [`Completion`].
+    /// Returns the length of the list.
+    pub(crate) fn prepare(self: Pin<&Self>, head: *const Entry) -> usize {
+        let mut count = 0;
+        Entry::iter_forward(head, false, |entry_ptr, _| {
+            let entry = Entry::entry_ref(entry_ptr);
+            entry
+                .prev_entry_ptr
+                .store(from_ref(self.get_ref()).cast::<Entry>().cast_mut(), Relaxed);
+            entry.state.fetch_or(Entry::COMPLETION_SET, Release);
+            count += 1;
+            false
+        });
+        self.cursor.store(head.cast_mut(), Release);
+        count
+    }
+
+    /// Allows cancellation helpers to complete entries after primitive state is settled.
+    #[inline]
+    pub(crate) fn start(self: Pin<&Self>) {
+        self.ready.store(true, Release);
+    }
+
+    /// Drains this context and waits for helper borrows before its owner leaves the stack frame.
+    ///
+    /// Waiting must happen through a shared reference, before `Drop` obtains exclusive access.
+    #[inline]
+    pub(crate) fn finish(self: Pin<&Self>) {
+        self.complete();
+        WaitQueue::wait_until(|| self.lock.load(Acquire), |lock| *lock == 0);
+    }
+
+    /// Completes entries through the shared cursor without holding its lock across callbacks.
+    fn complete(&self) {
+        if !self.ready.load(Acquire) {
+            return;
+        }
+        loop {
+            if self.lock.fetch_or(1, Acquire) & 1 != 0 {
+                WaitQueue::wait_until(|| self.lock.fetch_or(1, Acquire), |lock| lock & 1 == 0);
+            }
+            let entry_ptr = self.cursor.load(Relaxed);
+            if entry_ptr.is_null() {
+                self.lock.fetch_sub(1, Release);
+                return;
+            }
+
+            let entry = Entry::entry_ref(entry_ptr);
+            let next = entry.next_entry_ptr();
+            self.cursor.store(next.cast_mut(), Relaxed);
+            let notification = Entry::finalize_result(entry_ptr, self.result);
+            self.lock.fetch_sub(1, Release);
+
+            // Nothing is held during notification.
+            notification.notify();
+        }
+    }
+}
+
+impl Notification {
+    /// Invokes callbacks only after releasing all entries.
+    #[inline]
+    fn notify(self) {
+        match self {
+            Self::None => {}
+            Self::Async(waker) => {
+                Entry::contain_unwind(|| waker.wake_by_ref());
+                Entry::contain_unwind(|| drop(waker));
+            }
+            Self::Sync(thread) => {
+                Entry::contain_unwind(|| thread.unpark());
+            }
+        }
+    }
+}
+
 impl Monitor {
     /// Removes any previously set [`Waker`].
     #[inline]
@@ -709,6 +963,25 @@ mod unwind_tests {
 
     use super::*;
     use crate::Lock;
+
+    #[test]
+    fn short_spin_timeout() {
+        // Fail rather than hang if the timer is accidentally restarted at every capped batch.
+        let mut probes = 0;
+        assert_eq!(
+            WaitQueue::spin_until_for(
+                || {
+                    probes += 1;
+                    (probes == 10_000).then_some(())
+                },
+                Option::is_some,
+                Duration::from_micros(1),
+                16,
+                16,
+            ),
+            None
+        );
+    }
 
     #[test]
     fn synchronous_panic_recovery() {

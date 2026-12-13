@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::pin::{Pin, pin};
-use std::ptr::{null_mut, without_provenance_mut};
+use std::ptr::{null, null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed};
@@ -16,7 +16,7 @@ use crate::Pager;
 use crate::opcode::Opcode;
 use crate::pager::{self, SyncResult};
 use crate::sync_primitive::SyncPrimitive;
-use crate::wait_queue::{Entry, WaitQueue};
+use crate::wait_queue::{Completion, Entry, WaitQueue};
 
 /// [`Barrier`] waits until a specified number of tasks or threads have arrived before releasing them.
 ///
@@ -247,16 +247,18 @@ impl Barrier {
                 {
                     Ok(value) => {
                         let mut anchor_ptr = WaitQueue::to_anchor_ptr(value);
-                        if !anchor_ptr.is_null() {
-                            let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
-                            Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {
-                                count += 1;
-                                // `0` means that all the tasks have reached the barrier, but this
-                                // task is not the last one.
-                                Entry::set_result(entry_ptr, 0);
-                                false
-                            });
-                        }
+
+                        // Count before publishing results; cancellation must not reclaim entries
+                        // until the next round's counter has been reset.
+                        let completed_entries = if anchor_ptr.is_null() {
+                            null()
+                        } else {
+                            WaitQueue::to_entry_ptr(anchor_ptr)
+                        };
+                        Entry::iter_forward(completed_entries, false, |_, _| {
+                            count += 1;
+                            false
+                        });
                         debug_assert!(count <= Self::MAX_TASKS);
 
                         // Wake up waiting tasks after cancellation cleanup has unlocked the queue.
@@ -282,14 +284,13 @@ impl Barrier {
                                 Err(new_state) => resetting = new_state,
                             }
                         }
-                        if !anchor_ptr.is_null() {
-                            let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
-                            Entry::iter_forward(tail_entry_ptr, false, |entry_ptr, _| {
-                                // `2` means that the waiting task needs to retry.
-                                Entry::set_result(entry_ptr, 2);
-                                false
-                            });
-                        }
+
+                        let retrying_entries = if anchor_ptr.is_null() {
+                            null()
+                        } else {
+                            WaitQueue::to_entry_ptr(anchor_ptr)
+                        };
+                        Self::complete_waiters(completed_entries, retrying_entries);
 
                         // `1` means that the task is the last one to count down the barrier.
                         Entry::set_result(wait_queue.entry_ptr(), 1);
@@ -323,6 +324,38 @@ impl Barrier {
                     }
                     Err(new_state) => state = new_state,
                 }
+            }
+        }
+    }
+
+    /// Completes both detached [`Entry`] lists after resetting the counter.
+    fn complete_waiters(completed_entries: *const Entry, retrying_entries: *const Entry) {
+        let (completed_entries, _) = Entry::complete_sync(completed_entries, 0);
+        let (retrying_entries, _) = Entry::complete_sync(retrying_entries, 2);
+        if completed_entries.is_null() && retrying_entries.is_null() {
+            return;
+        }
+
+        let completed = pin!((!completed_entries.is_null()).then(|| Completion::new(0)));
+        let retrying = pin!((!retrying_entries.is_null()).then(|| Completion::new(2)));
+        let contexts = [
+            (completed.as_ref().as_pin_ref(), completed_entries),
+            (retrying.as_ref().as_pin_ref(), retrying_entries),
+        ];
+        // Both contexts must be ready before a callback can cancel an entry in either batch.
+        for (context, entries) in contexts {
+            if let Some(context) = context {
+                context.prepare(entries);
+            }
+        }
+        for (context, _) in contexts {
+            if let Some(context) = context {
+                context.start();
+            }
+        }
+        for (context, _) in contexts {
+            if let Some(context) = context {
+                context.finish();
             }
         }
     }

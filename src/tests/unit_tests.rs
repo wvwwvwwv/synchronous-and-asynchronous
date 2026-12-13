@@ -1,17 +1,20 @@
+use std::cell::Cell;
 use std::future::Future;
 #[cfg(feature = "lock_api")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{Relaxed, Release};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Barrier as ThreadBarrier, Mutex as StdMutex};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::Duration;
 
 #[cfg(feature = "lock_api")]
 use futures::executor::block_on;
 
+use crate::sync_primitive::SyncPrimitive;
+use crate::wait_queue::WaitQueue;
 use crate::{Barrier, Gate, Lock, Pager, Semaphore, gate, lock};
 #[cfg(feature = "lock_api")]
 use crate::{Mutex, RwLock, lock_async as lock_mutex_async, read_async, write_async};
@@ -412,9 +415,6 @@ fn barrier_waiters<'b>(
     locked: bool,
     cx: &mut Context<'_>,
 ) -> Vec<BarrierWait<'b>> {
-    use crate::sync_primitive::SyncPrimitive;
-    use crate::wait_queue::WaitQueue;
-
     let state = SyncPrimitive::state(barrier);
     if locked {
         state.store(
@@ -477,7 +477,7 @@ fn barrier_cancellation() {
 
     let barrier = Barrier::with_count(0);
     let mut waiters = barrier_waiters(&barrier, 1, true, &mut cx);
-    let calls = std::cell::Cell::new(0);
+    let calls = Cell::new(0);
     let mut waiting = Box::pin(barrier.wait_async_with(|| calls.set(calls.get() + 1)));
     assert!(waiting.as_mut().poll(&mut cx).is_pending());
     assert!(waiting.as_mut().poll(&mut cx).is_pending());
@@ -514,6 +514,7 @@ fn barrier_sync() {
 async fn semaphore_async() {
     let num_tasks = 64;
     let check = Arc::new(AtomicUsize::new(0));
+    let waiting = Arc::new(AtomicUsize::new(num_tasks));
     let semaphore = Arc::new(Semaphore::default());
 
     assert!(semaphore.acquire_many_sync(Semaphore::MAX_PERMITS));
@@ -522,8 +523,22 @@ async fn semaphore_async() {
     let mut tasks = Vec::new();
     for i in 0..num_tasks {
         let check = check.clone();
+        let waiting = waiting.clone();
         let semaphore = semaphore.clone();
         tasks.push(tokio::spawn(async move {
+            let permits = if i % 7 == 3 { 1 } else { 7 };
+            let begin_wait = || {
+                waiting.fetch_sub(1, Relaxed);
+            };
+            if permits == 1 {
+                semaphore.acquire_async_with(begin_wait).await;
+            } else {
+                assert!(semaphore.acquire_many_async_with(permits, begin_wait).await);
+            }
+            assert!(check.fetch_add(permits, Relaxed) + permits <= Semaphore::MAX_PERMITS);
+            check.fetch_sub(permits, Relaxed);
+            assert!(semaphore.release_many(permits));
+
             if i % 8 == 0 {
                 semaphore.acquire_sync();
             } else {
@@ -535,7 +550,10 @@ async fn semaphore_async() {
         }));
     }
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    // Every callback must run before releasing permits; do not rely on a startup sleep.
+    while waiting.load(Relaxed) != 0 {
+        tokio::task::yield_now().await;
+    }
     check.fetch_sub(Semaphore::MAX_PERMITS - 11, Relaxed);
     assert!(semaphore.release_many(Semaphore::MAX_PERMITS - 11));
 
@@ -544,9 +562,7 @@ async fn semaphore_async() {
     assert!(semaphore.release_many(11));
 
     join_tasks(tasks).await;
-
     assert_eq!(check.load(Relaxed), 0);
-
     assert!(semaphore.acquire_many_async(Semaphore::MAX_PERMITS).await);
     assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
 }
@@ -560,6 +576,7 @@ fn semaphore_sync() {
     };
     let num_iters = if cfg!(miri) { 32 } else { 256 };
     let check = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(ThreadBarrier::new(num_threads + 1));
     let semaphore = Arc::new(Semaphore::default());
 
     assert!(semaphore.acquire_many_sync(Semaphore::MAX_PERMITS));
@@ -568,97 +585,41 @@ fn semaphore_sync() {
     let mut threads = Vec::new();
     for i in 0..num_threads {
         let check = check.clone();
+        let barrier = barrier.clone();
         let semaphore = semaphore.clone();
         threads.push(thread::spawn(move || {
-            for _ in 0..num_iters {
-                assert!(semaphore.acquire_many_sync(i + 1));
-                assert!(check.fetch_add(i + 1, Relaxed) + i < Semaphore::MAX_PERMITS);
+            for j in 0..num_iters {
+                let permits = if j == 0 {
+                    if i % 7 == 3 { 1 } else { 3 }
+                } else {
+                    i + 1
+                };
+                if j == 0 {
+                    let begin_wait = || {
+                        barrier.wait();
+                    };
+                    if permits == 1 {
+                        semaphore.acquire_sync_with(begin_wait);
+                    } else {
+                        assert!(semaphore.acquire_many_sync_with(permits, begin_wait));
+                    }
+                } else {
+                    assert!(semaphore.acquire_many_sync(permits));
+                }
+                assert!(check.fetch_add(permits, Relaxed) + permits <= Semaphore::MAX_PERMITS);
                 thread::sleep(Duration::from_micros(1));
-                check.fetch_sub(i + 1, Relaxed);
-                assert!(semaphore.release_many(i + 1));
+                check.fetch_sub(permits, Relaxed);
+                assert!(semaphore.release_many(permits));
             }
         }));
     }
 
-    thread::sleep(Duration::from_micros(1));
+    barrier.wait();
     check.fetch_sub(Semaphore::MAX_PERMITS, Relaxed);
     assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
 
     join_threads(threads);
     assert_eq!(check.load(Relaxed), 0);
-}
-
-#[test]
-fn semaphore_sync_wait_callback() {
-    let num_threads = if cfg!(miri) {
-        4
-    } else {
-        Semaphore::MAX_PERMITS
-    };
-    let barrier = Arc::new(Barrier::with_count(num_threads));
-    let semaphore = Arc::new(Semaphore::default());
-
-    assert!(semaphore.acquire_many_sync(Semaphore::MAX_PERMITS));
-
-    let mut threads = Vec::new();
-    for i in 0..num_threads {
-        let barrier = barrier.clone();
-        let semaphore = semaphore.clone();
-        threads.push(thread::spawn(move || {
-            let permits = if i % 7 == 3 { 1 } else { 3 };
-            let begin_wait = || {
-                if i != 0 {
-                    barrier.wait_sync();
-                }
-            };
-            if permits == 1 {
-                semaphore.acquire_sync_with(begin_wait);
-            } else {
-                assert!(semaphore.acquire_many_sync_with(permits, begin_wait));
-            }
-            assert!(semaphore.release_many(permits));
-        }));
-    }
-
-    barrier.wait_sync();
-    assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
-
-    join_threads(threads);
-}
-
-#[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-async fn semaphore_async_wait_callback() {
-    let num_tasks = 8;
-    let barrier = Arc::new(AtomicUsize::new(num_tasks));
-    let semaphore = Arc::new(Semaphore::default());
-
-    assert!(semaphore.acquire_many_sync(Semaphore::MAX_PERMITS));
-
-    let mut tasks = Vec::new();
-    for i in 0..num_tasks {
-        let barrier = barrier.clone();
-        let semaphore = semaphore.clone();
-        tasks.push(tokio::spawn(async move {
-            let permits = if i % 7 == 3 { 1 } else { 7 };
-            let begin_wait = || {
-                barrier.fetch_sub(1, Relaxed);
-            };
-            if permits == 1 {
-                semaphore.acquire_async_with(begin_wait).await;
-            } else {
-                assert!(semaphore.acquire_many_async_with(permits, begin_wait).await);
-            }
-            assert!(semaphore.release_many(permits));
-        }));
-    }
-
-    while barrier.load(Relaxed) != 0 {
-        tokio::task::yield_now().await;
-    }
-    assert!(semaphore.release_many(Semaphore::MAX_PERMITS));
-
-    join_tasks(tasks).await;
 }
 
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
@@ -707,22 +668,9 @@ async fn semaphore_pager() {
 
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-async fn gate_async() {
-    gate_workload(64, 256, false).await;
-
-    for open in [false, true] {
-        let gate = Gate::default();
-        let expected = if open {
-            gate.open();
-            Ok(gate::State::Open)
-        } else {
-            gate.seal();
-            Err(gate::Error::Sealed)
-        };
-        assert_eq!(gate.enter_async().await, expected);
-        let mut waited = false;
-        assert_eq!(gate.enter_async_with(|| waited = true).await, expected);
-        assert!(!waited);
+async fn gate_async_and_pager() {
+    for (num_tasks, num_iters, pager_mode) in [(64, 256, false), (8, 64, true)] {
+        gate_workload(num_tasks, num_iters, pager_mode).await;
     }
 }
 
@@ -754,7 +702,8 @@ fn gate_sync() {
 }
 
 #[test]
-fn gate_reset() {
+fn gate_state_and_reset() {
+    let mut cx = Context::from_waker(Waker::noop());
     for state in [gate::State::Open, gate::State::Sealed] {
         let gate = Gate::default();
         let expected = if state == gate::State::Open {
@@ -765,8 +714,17 @@ fn gate_reset() {
             Err(gate::Error::Sealed)
         };
         assert_eq!(gate.enter_sync(), expected);
+        assert_eq!(
+            pin!(gate.enter_async()).as_mut().poll(&mut cx),
+            Poll::Ready(expected)
+        );
         let mut waited = false;
         assert_eq!(gate.enter_sync_with(|| waited = true), expected);
+        assert!(!waited);
+        {
+            let mut entering = pin!(gate.enter_async_with(|| waited = true));
+            assert_eq!(entering.as_mut().poll(&mut cx), Poll::Ready(expected));
+        }
         assert!(!waited);
         assert_eq!(gate.reset(), Some(state));
         assert_eq!(gate.state(Relaxed), gate::State::Controlled);
@@ -825,12 +783,6 @@ async fn gate_workload(num_tasks: usize, num_iters: usize, pager_mode: bool) {
     join_tasks(tasks).await;
     assert_eq!(check.load(Relaxed), num_iters * num_tasks);
     assert_eq!(granted, num_iters * num_tasks);
-}
-
-#[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
-async fn gate_pager() {
-    gate_workload(8, 64, true).await;
 }
 
 #[test]
@@ -1128,4 +1080,425 @@ fn poisoned_raw_lock() {
     assert!(catch_unwind(AssertUnwindSafe(|| rwlock.write())).is_err());
     assert!(catch_unwind(AssertUnwindSafe(|| { block_on(read_async(&rwlock)) })).is_err());
     assert!(catch_unwind(AssertUnwindSafe(|| { block_on(write_async(&rwlock)) })).is_err());
+}
+
+type Request = Pin<Box<dyn Future<Output = ()> + Send>>;
+type Case = (Request, Request, Box<dyn FnOnce()>, Box<dyn FnOnce()>);
+
+/// Cancels another waiter from a notification callback or its destructor.
+struct CancelOther {
+    victim: StdMutex<Option<Request>>,
+    cancelled: Arc<AtomicUsize>,
+    on_drop: bool,
+}
+
+impl CancelOther {
+    #[inline]
+    fn cancel(&self) {
+        let victim = self.victim.lock().unwrap().take();
+        if let Some(victim) = victim {
+            drop(victim);
+            self.cancelled.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+impl Wake for CancelOther {
+    #[inline]
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    #[inline]
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.on_drop {
+            self.cancel();
+        }
+    }
+}
+
+impl Drop for CancelOther {
+    #[inline]
+    fn drop(&mut self) {
+        if self.on_drop {
+            self.cancel();
+        }
+    }
+}
+
+#[inline]
+fn pending(mut request: Request, cx: &mut Context<'_>) -> Request {
+    assert!(request.as_mut().poll(cx).is_pending());
+    request
+}
+
+fn lock_case(poison: bool, sync_victim: bool, finished: &Arc<AtomicUsize>) -> Case {
+    let lock = Arc::new(Lock::new());
+    assert!(lock.lock_sync());
+    let victim_lock = lock.clone();
+    let notifier_lock = lock.clone();
+    let complete_lock = lock.clone();
+    let finished = finished.clone();
+    (
+        Box::pin(async move {
+            if sync_victim {
+                let mut pager = pin!(Pager::default());
+                assert!(victim_lock.register_pager(&mut pager, lock::Mode::Shared, true));
+                // Cancellation drops a synchronous entry without consuming its granted result.
+                std::future::pending::<()>().await;
+            } else {
+                assert_eq!(victim_lock.share_async().await, !poison);
+                if !poison {
+                    assert!(victim_lock.release_share());
+                }
+            }
+        }),
+        Box::pin(async move {
+            assert_eq!(notifier_lock.share_async().await, !poison);
+            if !poison {
+                assert!(notifier_lock.release_share());
+            }
+            finished.fetch_add(1, Relaxed);
+        }),
+        Box::new(move || {
+            assert!(if poison {
+                complete_lock.poison_lock()
+            } else {
+                complete_lock.release_lock()
+            });
+        }),
+        Box::new(move || {
+            if poison {
+                assert!(lock.is_poisoned(Relaxed));
+                assert!(lock.clear_poison());
+            }
+            assert!(lock.is_free(Relaxed));
+            assert!(!lock.release_share());
+        }),
+    )
+}
+
+#[test]
+fn cancel_completed_acquisition() {
+    for shared in [false, true] {
+        for poison in [false, true] {
+            let lock = Lock::new();
+            assert!(lock.lock_sync());
+            let mut acquire: Pin<Box<dyn Future<Output = bool> + '_>> = if shared {
+                Box::pin(lock.share_async())
+            } else {
+                Box::pin(lock.lock_async())
+            };
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(acquire.as_mut().poll(&mut cx).is_pending());
+            if poison {
+                assert!(lock.poison_lock());
+            } else {
+                assert!(lock.release_lock());
+            }
+            drop(acquire);
+            if poison {
+                assert!(lock.clear_poison());
+            }
+            assert!(lock.is_free(Relaxed));
+            assert!(lock.lock_sync());
+            assert!(lock.release_lock());
+        }
+    }
+}
+
+#[test]
+fn concurrent_cancellation() {
+    for _ in 0..if cfg!(miri) { 2 } else { 64 } {
+        let lock = Arc::new(Lock::new());
+        assert!(lock.lock_sync());
+        let mut first = Box::pin(Pager::default());
+        let mut second = Box::pin(Pager::default());
+        let mut survivor = Box::pin(Pager::default());
+        for pager in [&mut first, &mut second, &mut survivor] {
+            assert!(lock.register_pager(&mut pager.as_mut(), lock::Mode::Shared, false));
+        }
+        let release = {
+            let lock = lock.clone();
+            thread::spawn(move || assert!(lock.release_lock()))
+        };
+        drop(first);
+        drop(second);
+        release.join().unwrap();
+        assert_eq!(survivor.as_mut().try_poll(), Ok(true));
+        assert!(lock.release_share());
+        assert!(!lock.release_share());
+        assert!(lock.is_free(Relaxed));
+    }
+}
+
+#[test]
+fn unbounded_gate() {
+    let count = if cfg!(miri) { 4 } else { 4096 };
+    let gate = Arc::new(Gate::new());
+    let victim_gate = gate.clone();
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let victim = pending(
+        Box::pin(async move {
+            let _ = victim_gate.enter_async().await;
+        }),
+        &mut noop_cx,
+    );
+    let mut pagers: Vec<_> = (0..count).map(|_| Box::pin(Pager::default())).collect();
+    for pager in &mut pagers {
+        assert!(gate.register_pager(&mut pager.as_mut(), false));
+    }
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(CancelOther {
+        victim: StdMutex::new(Some(victim)),
+        cancelled: cancelled.clone(),
+        on_drop: false,
+    }));
+    let mut notifier = Box::pin(gate.enter_async());
+    assert!(
+        notifier
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert_eq!(gate.permit(), Ok(count + 2));
+    assert_eq!(cancelled.load(Relaxed), 1);
+    assert!(notifier.as_mut().poll(&mut noop_cx).is_ready());
+    for pager in &mut pagers {
+        assert!(pager.as_mut().try_poll().is_ok());
+    }
+    assert_eq!(gate.permit(), Ok(0));
+}
+
+#[test]
+fn mixed_completion() {
+    for modes in [
+        [true; 5],
+        [false; 5],
+        [true, false, true, false, true],
+        [false, true, false, true, false],
+    ] {
+        let lock = Lock::new();
+        assert!(lock.lock_sync());
+        let mut pagers: Vec<_> = modes.iter().map(|_| Box::pin(Pager::default())).collect();
+        for (pager, is_sync) in pagers.iter_mut().zip(modes) {
+            assert!(lock.register_pager(&mut pager.as_mut(), lock::Mode::Shared, is_sync));
+        }
+        assert!(lock.release_lock());
+        for pager in &mut pagers {
+            assert_eq!(pager.as_mut().try_poll(), Ok(true));
+            assert!(lock.release_share());
+        }
+        assert!(lock.is_free(Relaxed));
+        assert!(!lock.release_share());
+
+        let semaphore = Semaphore::with_permits(0);
+        let mut pagers: Vec<_> = modes.iter().map(|_| Box::pin(Pager::default())).collect();
+        for (pager, is_sync) in pagers.iter_mut().zip(modes) {
+            assert!(semaphore.register_pager(&mut pager.as_mut(), 1, is_sync));
+        }
+        assert!(semaphore.release_many(modes.len()));
+        for pager in &mut pagers {
+            assert_eq!(pager.as_mut().try_poll(), Ok(()));
+        }
+        assert_eq!(semaphore.available_permits(Relaxed), 0);
+        assert!(semaphore.release_many(modes.len()));
+        assert_eq!(semaphore.available_permits(Relaxed), modes.len());
+    }
+}
+
+#[test]
+fn mixed_poison_and_gate_completion() {
+    for modes in [
+        [true; 5],
+        [false; 5],
+        [true, false, true, false, true],
+        [false, true, false, true, false],
+    ] {
+        let lock = Lock::new();
+        assert!(lock.lock_sync());
+        let mut pagers: Vec<_> = modes.iter().map(|_| Box::pin(Pager::default())).collect();
+        for (pager, is_sync) in pagers.iter_mut().zip(modes) {
+            assert!(lock.register_pager(&mut pager.as_mut(), lock::Mode::Shared, is_sync));
+        }
+        assert!(lock.poison_lock());
+        for pager in &mut pagers {
+            assert_eq!(pager.as_mut().try_poll(), Ok(false));
+        }
+        assert!(lock.clear_poison());
+        assert!(lock.is_free(Relaxed));
+
+        for action in 0..4 {
+            let gate = Gate::new();
+            let mut pagers: Vec<_> = modes.iter().map(|_| Box::pin(Pager::default())).collect();
+            for (pager, is_sync) in pagers.iter_mut().zip(modes) {
+                assert!(gate.register_pager(&mut pager.as_mut(), is_sync));
+            }
+            let (count, expected) = match action {
+                0 => (gate.permit().unwrap(), Ok(gate::State::Controlled)),
+                1 => (gate.reject().unwrap(), Err(gate::Error::Rejected)),
+                2 => (gate.seal().1, Err(gate::Error::Sealed)),
+                _ => (gate.open().1, Ok(gate::State::Open)),
+            };
+            assert_eq!(count, modes.len());
+            for pager in &mut pagers {
+                assert_eq!(pager.as_mut().try_poll(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn cancel_sync_poison_notification() {
+    for on_drop in [false, true] {
+        let finished = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let (victim, notifier, complete, check) = lock_case(true, true, &finished);
+        let mut cx = Context::from_waker(Waker::noop());
+        let victim = pending(victim, &mut cx);
+        let waker = Waker::from(Arc::new(CancelOther {
+            victim: StdMutex::new(Some(victim)),
+            cancelled: cancelled.clone(),
+            on_drop,
+        }));
+        let mut notifier = pending(notifier, &mut Context::from_waker(&waker));
+        drop(waker);
+        complete();
+        assert_eq!(cancelled.load(Relaxed), 1);
+        assert!(notifier.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(finished.load(Relaxed), 1);
+        drop(notifier);
+        check();
+    }
+}
+
+#[test]
+fn mixed_barrier_completion() {
+    for num_threads in [1, 2] {
+        let barrier = Arc::new(Barrier::with_count(5));
+        let ready = Arc::new(ThreadBarrier::new(num_threads + 1));
+        let threads: Vec<_> = (0..num_threads)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let ready = ready.clone();
+                thread::spawn(move || {
+                    assert!(!barrier.wait_sync_with(|| {
+                        ready.wait();
+                    }));
+                })
+            })
+            .collect();
+        let mut cx = Context::from_waker(Waker::noop());
+        let waiters = barrier_waiters(&barrier, 4 - num_threads, false, &mut cx);
+        ready.wait();
+        finish_barrier_round(&barrier, waiters, &mut cx);
+        join_threads(threads);
+        assert_eq!(barrier.count(Relaxed), 5);
+    }
+}
+
+#[test]
+fn cancel_recursive() {
+    for primitive in [
+        "lock",
+        "mixed",
+        "poison",
+        "semaphore",
+        "gate",
+        "reject",
+        "seal",
+        "open",
+        "barrier",
+    ] {
+        for on_drop in [false, true] {
+            let mut noop_cx = Context::from_waker(Waker::noop());
+            let finished = Arc::new(AtomicUsize::new(0));
+            let cancelled = Arc::new(AtomicUsize::new(0));
+            let (victim, notifier, complete, check): Case = match primitive {
+                "lock" | "poison" | "mixed" => {
+                    lock_case(primitive == "poison", primitive == "mixed", &finished)
+                }
+                "semaphore" => {
+                    let semaphore = Arc::new(Semaphore::with_permits(0));
+                    let victim_semaphore = semaphore.clone();
+                    let notifier_semaphore = semaphore.clone();
+                    let complete_semaphore = semaphore.clone();
+                    let finished = finished.clone();
+                    (
+                        Box::pin(async move {
+                            victim_semaphore.acquire_async().await;
+                            assert!(victim_semaphore.release());
+                        }),
+                        Box::pin(async move {
+                            notifier_semaphore.acquire_async().await;
+                            assert!(notifier_semaphore.release());
+                            finished.fetch_add(1, Relaxed);
+                        }),
+                        Box::new(move || assert!(complete_semaphore.release_many(2))),
+                        Box::new(move || assert_eq!(semaphore.available_permits(Relaxed), 2)),
+                    )
+                }
+                "gate" | "reject" | "seal" | "open" => {
+                    let gate = Arc::new(Gate::new());
+                    let victim_gate = gate.clone();
+                    let notifier_gate = gate.clone();
+                    let complete_gate = gate.clone();
+                    let finished = finished.clone();
+                    let rejected = primitive == "reject" || primitive == "seal";
+                    (
+                        Box::pin(async move {
+                            let _ = victim_gate.enter_async().await;
+                        }),
+                        Box::pin(async move {
+                            assert_eq!(notifier_gate.enter_async().await.is_err(), rejected);
+                            finished.fetch_add(1, Relaxed);
+                        }),
+                        Box::new(move || match primitive {
+                            "gate" => assert_eq!(complete_gate.permit(), Ok(2)),
+                            "reject" => assert_eq!(complete_gate.reject(), Ok(2)),
+                            "seal" => assert_eq!(complete_gate.seal().1, 2),
+                            "open" => assert_eq!(complete_gate.open().1, 2),
+                            _ => unreachable!(),
+                        }),
+                        Box::new(move || assert_eq!(gate.open().1, 0)),
+                    )
+                }
+                "barrier" => {
+                    let barrier = Arc::new(Barrier::with_count(3));
+                    let victim_barrier = barrier.clone();
+                    let notifier_barrier = barrier.clone();
+                    let complete_barrier = barrier.clone();
+                    let finished = finished.clone();
+                    (
+                        Box::pin(async move {
+                            assert!(!victim_barrier.wait_async().await);
+                        }),
+                        Box::pin(async move {
+                            assert!(!notifier_barrier.wait_async().await);
+                            finished.fetch_add(1, Relaxed);
+                        }),
+                        Box::new(move || assert!(complete_barrier.wait_sync())),
+                        Box::new(move || assert_eq!(barrier.count(Relaxed), 3)),
+                    )
+                }
+                _ => panic!("unknown primitive: {primitive}"),
+            };
+            let victim = pending(victim, &mut noop_cx);
+            let waker = Waker::from(Arc::new(CancelOther {
+                victim: StdMutex::new(Some(victim)),
+                cancelled: cancelled.clone(),
+                on_drop,
+            }));
+            let mut notifier = pending(notifier, &mut Context::from_waker(&waker));
+
+            // The notification now holds the only reference to `CancelOther`.
+            drop(waker);
+            complete();
+            assert_eq!(cancelled.load(Relaxed), 1);
+            assert!(notifier.as_mut().poll(&mut noop_cx).is_ready());
+            assert_eq!(finished.load(Relaxed), 1);
+            drop(notifier);
+            check();
+        }
+    }
 }
