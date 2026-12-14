@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use loom::sync::atomic::AtomicPtr;
 
 use crate::opcode::Opcode;
-use crate::wait_queue::{Completion, Entry, WaitQueue};
+use crate::wait_queue::{Entry, WaitQueue};
 
 /// Defines base operations for synchronization primitives.
 pub(crate) trait SyncPrimitive: Sized {
@@ -20,7 +20,7 @@ pub(crate) trait SyncPrimitive: Sized {
     /// Returns the maximum number of shared owners.
     fn max_shared_owners() -> usize;
 
-    /// Called when an enqueued wait queue entry is being dropped without acknowledging the result.
+    /// Called when a pollable wait queue entry is being dropped without acknowledging the result.
     fn drop_wait_queue_entry(entry_ptr: *const Entry);
 
     /// Attempts to push a wait queue entry into the wait queue.
@@ -265,11 +265,7 @@ pub(crate) trait SyncPrimitive: Sized {
             }
         }
 
-        if !async_entries.is_null() {
-            let completion = pin!(Completion::new(0));
-            completion.as_ref().prepare(async_entries);
-            completion.as_ref().finish();
-        }
+        Entry::complete_async(async_entries, 0);
     }
 
     /// Removes a wait queue entry from the wait queue.

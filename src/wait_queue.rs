@@ -9,7 +9,7 @@ use std::hint::spin_loop;
 use std::marker::PhantomPinned;
 use std::mem::{align_of, forget};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::ptr::{from_ref, null, null_mut};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 #[cfg(not(feature = "loom"))]
@@ -40,9 +40,9 @@ use crate::sync_primitive::SyncPrimitive;
 pub(crate) struct WaitQueue {
     /// Wait queue entry raw data.
     ///
-    /// The raw data is used to instantiate an anchor of the wait queue entry at a 128B-aligned
-    /// memory address. The anchor contains an offset value that enables other threads to locate
-    /// the [`WaitQueue`] and its [`Entry`].
+    /// The raw data is used to instantiate an anchor of the wait queue entry at an address aligned
+    /// to [`VIRTUAL_ALIGNMENT`](Self::VIRTUAL_ALIGNMENT). The anchor contains an offset value that
+    /// enables other threads to locate the [`WaitQueue`] and its [`Entry`].
     ///
     /// An [`Entry`] is instantiated in either the first or second half of the raw data area, and
     /// the half used is determined by the offset value in the anchor: the one that does not
@@ -264,9 +264,9 @@ impl WaitQueue {
             .map_addr(|addr| {
                 let anchor_addr = if addr % Self::VIRTUAL_ALIGNMENT == 0 {
                     // Perfectly aligned, so the anchor is at the start address, and the entry is at
-                    // the 64th byte.
+                    // offset `Self::VIRTUAL_ALIGNMENT / 2`.
                     //
-                    // `128: start/anchor | 192: entry`.
+                    // Without Loom: `128: start/anchor | 192: entry`.
                     addr
                 } else {
                     // If the address is not perfectly aligned, we need to round up to the next
@@ -287,7 +287,7 @@ impl WaitQueue {
         (anchor_ptr, offset)
     }
 
-    /// Spins for a fixed amount of time until the condition is met.
+    /// Spins for a bounded amount of time until the condition is met.
     #[cold]
     #[inline(never)]
     pub(crate) fn spin_until<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(pred: P, check: C) -> R {
@@ -525,7 +525,7 @@ impl Entry {
                     Self::entry_ref(next_entry_ptr).update_prev_entry_ptr(entry_ptr);
                 }
 
-                // The result is set here, so the scope should be protected.
+                // The closure may finalize the entry, so do not access it afterwards.
                 if f(entry_ptr, next_entry_ptr) {
                     return;
                 }
@@ -580,6 +580,21 @@ impl Entry {
             Self::entry_ref(async_tail).update_next_entry_anchor_ptr(null());
         }
         (async_head, count)
+    }
+
+    /// Finalizes asynchronous entries.
+    pub(crate) fn complete_async(head: *const Self, result: u8) {
+        if head.is_null() {
+            return;
+        }
+        if Self::entry_ref(head).next_entry_ptr().is_null() {
+            // Directly set the result for the singleton entry.
+            Self::set_result(head, result);
+        } else {
+            let completion = pin!(Completion::new(result));
+            completion.as_ref().prepare(head);
+            completion.as_ref().finish();
+        }
     }
 
     /// Sets the result for a single entry and then notifies its monitor.
@@ -680,31 +695,32 @@ impl Entry {
                 );
                 continue;
             }
-            match entry.state.compare_exchange(
-                state,
-                state | Self::RESULT_SET | u16::from(result),
-                AcqRel,
-                Acquire,
-            ) {
+            let has_monitor = state & Self::WAKER_SET != 0;
+            let mut result_state = state | Self::RESULT_SET | u16::from(result);
+            if !has_monitor {
+                // No monitor to extract: directly finalize the result.
+                result_state |= Self::RESULT_FINALIZED;
+            }
+            match entry
+                .state
+                .compare_exchange(state, result_state, AcqRel, Acquire)
+            {
+                Ok(_) if !has_monitor => return Notification::None,
                 Ok(_) => break,
                 Err(new_state) => state = new_state,
             }
         }
 
         // `RESULT_SET` prevents access to both `Completion` and `Monitor`.
-        let notification = if state & Self::WAKER_SET != 0 {
-            unsafe {
-                match &entry.monitor {
-                    Monitor::Async(waker) => (*waker.get())
-                        .take()
-                        .map_or(Notification::None, Notification::Async),
-                    Monitor::Sync(thread) => (*thread.get())
-                        .take()
-                        .map_or(Notification::None, Notification::Sync),
-                }
+        let notification = unsafe {
+            match &entry.monitor {
+                Monitor::Async(waker) => (*waker.get())
+                    .take()
+                    .map_or(Notification::None, Notification::Async),
+                Monitor::Sync(thread) => (*thread.get())
+                    .take()
+                    .map_or(Notification::None, Notification::Sync),
             }
-        } else {
-            Notification::None
         };
         entry.state.fetch_or(Self::RESULT_FINALIZED, AcqRel);
 
@@ -774,7 +790,7 @@ impl Entry {
         Poll::Pending
     }
 
-    /// Polls the result, asynchronously, with supplied thread operations.
+    /// Polls the result, synchronously, with supplied thread operations.
     fn poll_result_sync_with<C: FnMut() -> Thread, P: FnMut()>(
         &self,
         mut current_thread: C,
@@ -916,7 +932,7 @@ impl Completion {
 unsafe impl Sync for Completion {}
 
 impl Notification {
-    /// Invokes callbacks only after releasing all entries.
+    /// Invokes callbacks only after releasing the entry.
     #[inline]
     fn notify(self) {
         match self {

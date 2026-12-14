@@ -15,7 +15,7 @@ use loom::sync::atomic::AtomicPtr;
 use crate::opcode::Opcode;
 use crate::pager::SyncResult;
 use crate::sync_primitive::SyncPrimitive;
-use crate::wait_queue::{Completion, Entry, WaitQueue};
+use crate::wait_queue::{Entry, WaitQueue};
 use crate::{Pager, pager};
 
 /// [`Gate`] is a synchronization primitive that blocks tasks from entering a critical section until
@@ -562,11 +562,7 @@ impl Gate {
                     let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
                     let (async_entries, resolved) = Entry::complete_sync(tail_entry_ptr, result);
                     count = resolved;
-                    if !async_entries.is_null() {
-                        let completion = pin!(Completion::new(result));
-                        completion.as_ref().prepare(async_entries);
-                        completion.as_ref().finish();
-                    }
+                    Entry::complete_async(async_entries, result);
                 }
                 (prev_state, count)
             }

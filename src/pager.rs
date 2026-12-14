@@ -32,7 +32,7 @@ pub struct Pager<'s, S: SyncResult> {
 pub enum Error {
     /// The [`Pager`] is not registered in a synchronization primitive.
     NotRegistered,
-    /// The [`Pager`] is registered in a synchronization primitive with a different mode.
+    /// The wrong mode was used for the [`Pager`].
     WrongMode,
     /// The result is not ready.
     NotReady,

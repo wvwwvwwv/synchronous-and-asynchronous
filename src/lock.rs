@@ -1,7 +1,7 @@
 //! [`Lock`] is a low-level locking primitive for both synchronous and asynchronous operations.
 
 use std::fmt;
-use std::pin::{Pin, pin};
+use std::pin::Pin;
 use std::ptr::{null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
@@ -14,7 +14,7 @@ use crate::Pager;
 use crate::opcode::Opcode;
 use crate::pager::{self, SyncResult};
 use crate::sync_primitive::SyncPrimitive;
-use crate::wait_queue::{Completion, Entry, WaitQueue};
+use crate::wait_queue::{Entry, WaitQueue};
 
 /// [`Lock`] is a low-level locking primitive for both synchronous and asynchronous operations.
 ///
@@ -44,14 +44,8 @@ pub enum Mode {
     /// Acquires a shared lock.
     Shared,
     /// Waits for the [`Lock`] to be free or poisoned.
-    ///
-    /// [`Self::WaitExclusive`], [`Self::WaitShared`], [`Lock::try_lock`], and [`Lock::try_share`]
-    /// provide a way to bypass the fair queuing mechanism without spinning.
     WaitExclusive,
     /// Waits for a shared lock to be available or the [`Lock`] to be poisoned.
-    ///
-    /// If a [`Self::WaitExclusive`] entry is in front of a [`Self::WaitShared`] entry, the
-    /// [`Self::WaitShared`] entry has to wait until the [`Self::WaitExclusive`] entry is processed.
     WaitShared,
 }
 
@@ -542,7 +536,7 @@ impl Lock {
     /// # Errors
     ///
     /// Returns a [`TryLockError`] if an exclusive lock is held, the number of shared owners has
-    /// reached [`Self::MAX_SHARED_OWNERS`], or the lock is poisoned.
+    /// reached [`Self::MAX_SHARED_OWNERS`], requests are queued, or the lock is poisoned.
     ///
     /// # Examples
     ///
@@ -923,11 +917,7 @@ impl Lock {
                         let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
                         let (async_entries, _) =
                             Entry::complete_sync(tail_entry_ptr, Self::POISONED);
-                        if !async_entries.is_null() {
-                            let completion = pin!(Completion::new(Self::POISONED));
-                            completion.as_ref().prepare(async_entries);
-                            completion.as_ref().finish();
-                        }
+                        Entry::complete_async(async_entries, Self::POISONED);
                     }
 
                     return true;

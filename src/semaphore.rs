@@ -266,7 +266,7 @@ impl Semaphore {
 
     /// Tries to get a permit from the semaphore.
     ///
-    /// Returns `false` if no permits are available.
+    /// Returns `false` if no permits are available or tasks are queued ahead of this request.
     ///
     /// # Examples
     ///

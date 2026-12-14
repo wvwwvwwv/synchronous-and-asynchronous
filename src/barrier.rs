@@ -332,7 +332,12 @@ impl Barrier {
     fn complete_waiters(completed_entries: *const Entry, retrying_entries: *const Entry) {
         let (completed_entries, _) = Entry::complete_sync(completed_entries, 0);
         let (retrying_entries, _) = Entry::complete_sync(retrying_entries, 2);
-        if completed_entries.is_null() && retrying_entries.is_null() {
+        if completed_entries.is_null() {
+            Entry::complete_async(retrying_entries, 2);
+            return;
+        }
+        if retrying_entries.is_null() {
+            Entry::complete_async(completed_entries, 0);
             return;
         }
 

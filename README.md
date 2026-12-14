@@ -8,7 +8,7 @@ Word-sized low-level synchronization primitives providing both asynchronous and 
 
 ## Features
 
-- No heap allocation.
+- No internal heap allocation.
 - No hidden global variables.
 - Provides both asynchronous and synchronous interfaces.
 - [`lock_api`](https://crates.io/crates/lock_api) support: `features = ["lock_api"]`.
@@ -16,7 +16,7 @@ Word-sized low-level synchronization primitives providing both asynchronous and 
 
 ## Lock
 
-`saa::Lock` is a low-level shared-exclusive lock providing both asynchronous and synchronous interfaces. Synchronous locking methods such as `lock_sync` and `share_sync` can be used simultaneously with their asynchronous counterparts `lock_async` and `share_async`. `saa::Lock` implements an allocation-free fair wait queue shared between both synchronous and asynchronous methods. `try_lock`, `try_share`, and the `WaitExclusive`/`WaitShared` pager modes can bypass fair queuing.
+`saa::Lock` is a low-level shared-exclusive lock providing both asynchronous and synchronous interfaces. Synchronous locking methods such as `lock_sync` and `share_sync` can be used simultaneously with their asynchronous counterparts `lock_async` and `share_async`. `saa::Lock` implements an allocation-free fair wait queue shared between both synchronous and asynchronous methods.
 
 ```rust
 use std::pin::pin;
@@ -67,7 +67,7 @@ block_on(async {
 
 ### [`lock_api`](https://crates.io/crates/lock_api) support
 
-The `lock_api` feature is automatically disabled when the `loom` feature is enabled since `loom` atomic types cannot be instantiated in const contexts.
+The `lock_api` integration is excluded when the `loom` feature is enabled since `loom` atomic types cannot be instantiated in const contexts.
 
 ```rust
 #[cfg(all(feature = "lock_api", not(feature = "loom")))]
