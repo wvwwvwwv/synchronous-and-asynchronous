@@ -8,6 +8,8 @@ use loom::thread::{spawn, yield_now};
 
 use crate::gate;
 use crate::lock::Mode;
+use crate::opcode::Opcode;
+use crate::wait_queue::{Completion, Entry, WaitQueue};
 use crate::{Barrier, Gate, Lock, Pager, Semaphore};
 
 #[test]
@@ -359,5 +361,57 @@ fn cancel_oldest() {
         assert_eq!(reader.as_mut().try_poll(), Ok(true));
         assert!(lock.release_share());
         assert!(!lock.release_share());
+    });
+}
+
+#[test]
+fn wait_queue_completion_prepare() {
+    loom::model(|| {
+        let lock = Lock::new();
+        let queue = Arc::new(WaitQueue::default());
+        queue.pin().construct(&lock, Opcode::Exclusive, false);
+        let helper_queue = queue.clone();
+        let helper = spawn(move || {
+            Entry::entry_ref(helper_queue.entry_ptr()).help_completion();
+        });
+        {
+            let completion = pin!(Completion::new(0));
+            assert_eq!(completion.as_ref().prepare(queue.entry_ptr()), 1);
+            completion.as_ref().finish();
+        }
+        // The completion's stack frame is gone before joining the helper.
+        helper.join().unwrap();
+        assert_eq!(
+            Entry::entry_ref(queue.entry_ptr()).try_consume_result(),
+            Some(0)
+        );
+    });
+}
+
+#[test]
+fn wait_queue_helper() {
+    loom::model(|| {
+        let lock = Lock::new();
+        let first = Arc::new(WaitQueue::default());
+        let second = Arc::new(WaitQueue::default());
+        first.pin().construct(&lock, Opcode::Exclusive, false);
+        second.pin().construct(&lock, Opcode::Exclusive, false);
+        Entry::entry_ref(first.entry_ptr()).update_next_entry_anchor_ptr(second.anchor_ptr().0);
+        let completion = pin!(Completion::new(0));
+        assert_eq!(completion.as_ref().prepare(first.entry_ptr()), 2);
+        let helper_queue = second.clone();
+        let helper = spawn(move || {
+            Entry::entry_ref(helper_queue.entry_ptr()).help_completion();
+        });
+        completion.as_ref().finish();
+        helper.join().unwrap();
+        assert_eq!(
+            Entry::entry_ref(first.entry_ptr()).try_consume_result(),
+            Some(0)
+        );
+        assert_eq!(
+            Entry::entry_ref(second.entry_ptr()).try_consume_result(),
+            Some(0)
+        );
     });
 }

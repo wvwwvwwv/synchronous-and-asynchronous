@@ -565,7 +565,6 @@ impl Gate {
                     if !async_entries.is_null() {
                         let completion = pin!(Completion::new(result));
                         completion.as_ref().prepare(async_entries);
-                        completion.as_ref().start();
                         completion.as_ref().finish();
                     }
                 }

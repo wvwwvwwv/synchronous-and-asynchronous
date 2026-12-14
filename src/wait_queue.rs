@@ -1,5 +1,7 @@
 //! Wait queue implementation.
 
+#[cfg(not(feature = "loom"))]
+use std::cell::Cell;
 use std::cell::UnsafeCell;
 use std::future::Future;
 #[cfg(not(feature = "loom"))]
@@ -11,16 +13,18 @@ use std::pin::Pin;
 use std::ptr::{from_ref, null, null_mut};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 #[cfg(not(feature = "loom"))]
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicUsize};
+use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicUsize};
 use std::task::{Context, Poll, Waker};
 #[cfg(not(feature = "loom"))]
 use std::thread::{Thread, current, park, yield_now};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "loom")]
+use loom::cell::Cell;
+#[cfg(feature = "loom")]
 use loom::hint::spin_loop;
 #[cfg(feature = "loom")]
-use loom::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicUsize};
+use loom::sync::atomic::{AtomicPtr, AtomicU16, AtomicUsize};
 #[cfg(feature = "loom")]
 use loom::thread::{Thread, current, park, yield_now};
 
@@ -82,16 +86,11 @@ pub(crate) struct Entry {
 /// Cancellation borrows a [`Completion`] through an entry and can finish the remaining list. Its
 /// cursor advances before an entry is finalized; thus, helpers never revisit an entry that its
 /// owner may already have acknowledged.
-#[derive(Default)]
 pub(crate) struct Completion {
-    /// First entry that has yet to be finalized.
-    cursor: AtomicPtr<Entry>,
+    /// First entry that has yet to be finalized, accessed only while the cursor lock is held.
+    cursor: Cell<*mut Entry>,
     /// Cursor lock and the number of outstanding helpers.
-    ///
-    /// The owner keeps the [`Completion`] alive until it becomes `0`.
     lock: AtomicUsize,
-    /// Flag indicating whether state updates have finished and helpers may complete entries.
-    ready: AtomicBool,
     /// Result for every entry in the list.
     result: u8,
     /// [`Completion`] must not move after preparation.
@@ -607,7 +606,7 @@ impl Entry {
             {
                 return;
             }
-            match self.state.compare_exchange_weak(
+            match self.state.compare_exchange(
                 state,
                 state | Self::COMPLETION_BORROWED,
                 AcqRel,
@@ -624,8 +623,6 @@ impl Entry {
         let borrowed = CompletionBorrow(completion);
         self.state.fetch_and(!Self::COMPLETION_BORROWED, Release);
 
-        // Wait until the `Completion` is ready.
-        WaitQueue::wait_until(|| borrowed.0.ready.load(Acquire), |ready| *ready);
         borrowed.0.complete();
     }
 
@@ -683,7 +680,7 @@ impl Entry {
                 );
                 continue;
             }
-            match entry.state.compare_exchange_weak(
+            match entry.state.compare_exchange(
                 state,
                 state | Self::RESULT_SET | u16::from(result),
                 AcqRel,
@@ -838,9 +835,8 @@ impl Completion {
     #[inline]
     pub(crate) const fn new(result: u8) -> Self {
         Self {
-            cursor: AtomicPtr::new(null_mut()),
-            lock: AtomicUsize::new(0),
-            ready: AtomicBool::new(false),
+            cursor: Cell::new(null_mut()),
+            lock: AtomicUsize::new(1),
             result,
             _pinned: PhantomPinned,
         }
@@ -851,18 +847,17 @@ impl Completion {
     #[inline]
     pub(crate) fn new(result: u8) -> Self {
         Self {
-            cursor: AtomicPtr::new(null_mut()),
-            lock: AtomicUsize::new(0),
-            ready: AtomicBool::new(false),
+            cursor: Cell::new(null_mut()),
+            lock: AtomicUsize::new(1),
             result,
             _pinned: PhantomPinned,
         }
     }
 
-    /// Associates a detached [`Entry`] list with this [`Completion`].
+    /// Associates a detached [`Entry`] list with this [`Completion`], and returns the length.
     ///
-    /// `prev_entry_ptr` is unused once detached and stores a pointer to this [`Completion`].
-    /// Returns the length of the list.
+    /// The cursor lock rejects helpers until the entire list is published. `prev_entry_ptr` is
+    /// unused once detached and stores a pointer to this [`Completion`].
     pub(crate) fn prepare(self: Pin<&Self>, head: *const Entry) -> usize {
         let mut count = 0;
         Entry::iter_forward(head, false, |entry_ptr, _| {
@@ -874,14 +869,9 @@ impl Completion {
             count += 1;
             false
         });
-        self.cursor.store(head.cast_mut(), Release);
+        self.cursor.set(head.cast_mut());
+        self.lock.fetch_sub(1, Release);
         count
-    }
-
-    /// Allows cancellation helpers to complete entries after primitive state is settled.
-    #[inline]
-    pub(crate) fn start(self: Pin<&Self>) {
-        self.ready.store(true, Release);
     }
 
     /// Drains this context and waits for helper borrows before its owner leaves the stack frame.
@@ -895,30 +885,35 @@ impl Completion {
 
     /// Completes entries through the shared cursor without holding its lock across callbacks.
     fn complete(&self) {
-        if !self.ready.load(Acquire) {
-            return;
-        }
         loop {
             if self.lock.fetch_or(1, Acquire) & 1 != 0 {
-                WaitQueue::wait_until(|| self.lock.fetch_or(1, Acquire), |lock| lock & 1 == 0);
+                WaitQueue::wait_until(
+                    || self.lock.load(Relaxed) & 1 == 0 && self.lock.fetch_or(1, Acquire) & 1 == 0,
+                    |acquired| *acquired,
+                );
             }
-            let entry_ptr = self.cursor.load(Relaxed);
+            let entry_ptr = self.cursor.get();
             if entry_ptr.is_null() {
                 self.lock.fetch_sub(1, Release);
                 return;
             }
 
-            let entry = Entry::entry_ref(entry_ptr);
-            let next = entry.next_entry_ptr();
-            self.cursor.store(next.cast_mut(), Relaxed);
+            let next = Entry::entry_ref(entry_ptr).next_entry_ptr();
+            self.cursor.set(next.cast_mut());
             let notification = Entry::finalize_result(entry_ptr, self.result);
             self.lock.fetch_sub(1, Release);
 
             // Nothing is held during notification.
             notification.notify();
+
+            if next.is_null() {
+                return;
+            }
         }
     }
 }
+
+unsafe impl Sync for Completion {}
 
 impl Notification {
     /// Invokes callbacks only after releasing all entries.

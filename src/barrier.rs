@@ -342,15 +342,9 @@ impl Barrier {
             (completed.as_ref().as_pin_ref(), completed_entries),
             (retrying.as_ref().as_pin_ref(), retrying_entries),
         ];
-        // Both contexts must be ready before a callback can cancel an entry in either batch.
         for (context, entries) in contexts {
             if let Some(context) = context {
                 context.prepare(entries);
-            }
-        }
-        for (context, _) in contexts {
-            if let Some(context) = context {
-                context.start();
             }
         }
         for (context, _) in contexts {

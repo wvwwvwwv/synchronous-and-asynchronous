@@ -926,7 +926,6 @@ impl Lock {
                         if !async_entries.is_null() {
                             let completion = pin!(Completion::new(Self::POISONED));
                             completion.as_ref().prepare(async_entries);
-                            completion.as_ref().start();
                             completion.as_ref().finish();
                         }
                     }
