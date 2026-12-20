@@ -1,8 +1,10 @@
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::future::Future;
 #[cfg(feature = "lock_api")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::{Pin, pin};
+use std::ptr::null;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{Relaxed, Release};
 use std::sync::{Arc, Barrier as ThreadBarrier, Mutex as StdMutex};
@@ -15,7 +17,7 @@ use futures::executor::block_on;
 
 use crate::sync_primitive::SyncPrimitive;
 use crate::wait_queue::WaitQueue;
-use crate::{Barrier, Gate, Lock, Pager, Semaphore, gate, lock};
+use crate::{Barrier, Gate, Lock, Pager, Semaphore, gate, lock, pager};
 #[cfg(feature = "lock_api")]
 use crate::{Mutex, RwLock, lock_async as lock_mutex_async, read_async, write_async};
 
@@ -1500,5 +1502,485 @@ fn cancel_recursive() {
             drop(notifier);
             check();
         }
+    }
+}
+
+/// Returns the next value of a deterministic pseudo-random sequence.
+fn xorshift(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+/// A [`Lock`] request waiting in a deep wait queue.
+enum QueuedRequest<'l> {
+    /// A [`Pager`] polled synchronously or asynchronously.
+    Pager(Pin<Box<Pager<'l, Lock>>>),
+    /// An asynchronous locking [`Future`].
+    Future(Pin<Box<dyn Future<Output = bool> + 'l>>),
+}
+
+impl QueuedRequest<'_> {
+    /// Returns `true` if the lock was acquired, `false` if the lock was poisoned, or `None` if the
+    /// request is still waiting.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Option<bool> {
+        match self {
+            Self::Pager(pager) => match pager.as_mut().try_poll() {
+                Ok(acquired) => Some(acquired),
+                Err(error) => {
+                    assert_eq!(error, pager::Error::NotReady);
+                    None
+                }
+            },
+            Self::Future(future) => match future.as_mut().poll(cx) {
+                Poll::Ready(acquired) => Some(acquired),
+                Poll::Pending => None,
+            },
+        }
+    }
+}
+
+#[test]
+fn wait_queue_deep_fifo() {
+    // The last request is asynchronous; it caches the head if the lock is poisoned.
+    let num_requests = if cfg!(miri) { 48 } else { 10_241 };
+    for poison in [false, true] {
+        let lock = Lock::new();
+        assert!(lock.lock_sync());
+
+        // A run of shared requests never exceeds `MAX_SHARED_OWNERS`, so it is granted at once.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut seed = 0x9E37_79B9_7F4A_7C15;
+        let mut shared_run = 0;
+        let mut requests: Vec<(bool, QueuedRequest<'_>)> = (0..num_requests)
+            .map(|i| {
+                let exclusive = i == num_requests / 2
+                    || shared_run == Lock::MAX_SHARED_OWNERS
+                    || xorshift(&mut seed) % 3 == 0;
+                shared_run = if exclusive { 0 } else { shared_run + 1 };
+                let request = if i % 3 == 2 {
+                    let mut future: Pin<Box<dyn Future<Output = bool> + '_>> = if exclusive {
+                        Box::pin(lock.lock_async())
+                    } else {
+                        Box::pin(lock.share_async())
+                    };
+                    assert!(future.as_mut().poll(&mut cx).is_pending());
+                    QueuedRequest::Future(future)
+                } else {
+                    let mode = if exclusive {
+                        lock::Mode::Exclusive
+                    } else {
+                        lock::Mode::Shared
+                    };
+                    let mut pager = Box::pin(Pager::default());
+                    assert!(lock.register_pager(&mut pager.as_mut(), mode, i % 3 == 0));
+                    QueuedRequest::Pager(pager)
+                };
+                (exclusive, request)
+            })
+            .collect();
+
+        // Each release grants the oldest requests that can inherit ownership, and nothing else.
+        assert!(lock.release_lock());
+        let mut head = 0;
+        while head < num_requests {
+            let batch = if requests[head].0 {
+                1
+            } else {
+                requests[head..]
+                    .iter()
+                    .take_while(|(exclusive, _)| !*exclusive)
+                    .count()
+            };
+            for (_, request) in &mut requests[head..head + batch] {
+                assert_eq!(request.poll(&mut cx), Some(true));
+            }
+            if let Some((_, request)) = requests.get_mut(head + batch) {
+                assert_eq!(request.poll(&mut cx), None);
+            }
+            if poison && head == num_requests / 2 {
+                // Poisoning the lock detaches the remaining requests.
+                assert!(lock.poison_lock());
+                for (_, request) in &mut requests[head + 1..] {
+                    assert_eq!(request.poll(&mut cx), Some(false));
+                }
+                assert!(lock.clear_poison());
+                break;
+            }
+            for (exclusive, _) in &requests[head..head + batch] {
+                assert!(if *exclusive {
+                    lock.release_lock()
+                } else {
+                    lock.release_share()
+                });
+            }
+            head += batch;
+        }
+        assert!(lock.is_free(Relaxed));
+    }
+}
+
+/// [`Lock`] grant rules applied to a model of its wait queue.
+#[derive(Default)]
+struct LockModel {
+    /// [`WaitQueue::DATA_MASK`] if exclusively locked, or the number of shared owners.
+    data: usize,
+    /// Waiting requests in FIFO order: `(request index, exclusive)`.
+    queue: VecDeque<(usize, bool)>,
+}
+
+impl LockModel {
+    /// Returns the resources a request acquires.
+    fn acquired_count(exclusive: bool) -> usize {
+        if exclusive { WaitQueue::DATA_MASK } else { 1 }
+    }
+
+    /// Returns `true` if a request can inherit ownership.
+    fn can_grant(&self, exclusive: bool) -> bool {
+        self.data == 0 || self.data + Self::acquired_count(exclusive) <= Lock::MAX_SHARED_OWNERS
+    }
+
+    /// Grants the oldest requests that can inherit ownership.
+    fn grant(&mut self) -> Vec<(usize, bool)> {
+        let mut granted = Vec::new();
+        while let Some(&(index, exclusive)) = self.queue.front() {
+            if !self.can_grant(exclusive) {
+                break;
+            }
+            self.data += Self::acquired_count(exclusive);
+            granted.push((index, exclusive));
+            self.queue.pop_front();
+        }
+        granted
+    }
+}
+
+/// Acknowledges or cancels granted requests, and returns the owners that acknowledged.
+fn settle_granted(
+    lock: &Lock,
+    model: &mut LockModel,
+    pagers: &mut [Option<Pin<Box<Pager<'_, Lock>>>>],
+    seed: &mut u64,
+) -> Vec<bool> {
+    let mut owners = Vec::new();
+    let mut granted: VecDeque<(usize, bool)> = model.grant().into();
+    while let Some((index, exclusive)) = granted.pop_front() {
+        let mut pager = pagers[index].take().unwrap();
+        if xorshift(seed) % 4 == 0 {
+            // Dropping an unacknowledged result releases what the request acquired.
+            drop(pager);
+            model.data -= LockModel::acquired_count(exclusive);
+            granted.extend(model.grant());
+        } else {
+            assert_eq!(pager.as_mut().try_poll(), Ok(true));
+            owners.push(exclusive);
+        }
+    }
+    let state = SyncPrimitive::state(lock).load(Relaxed).addr();
+    assert_eq!(state & WaitQueue::LOCKED_FLAG, 0);
+    assert_eq!(state & WaitQueue::DATA_MASK, model.data);
+    owners
+}
+
+#[test]
+fn wait_queue_cancellation() {
+    let num_requests = if cfg!(miri) { 16 } else { 2048 };
+    let num_steps = num_requests * 2;
+    let lock = Lock::new();
+    assert!(lock.lock_sync());
+    let mut model = LockModel {
+        data: WaitQueue::DATA_MASK,
+        ..LockModel::default()
+    };
+    let mut owners = vec![true];
+    let mut pagers: Vec<Option<Pin<Box<Pager<'_, Lock>>>>> = Vec::new();
+
+    // The tail entry at the end of the last pass over the wait queue caches the head.
+    let mut cache_holder = None;
+    let mut seed = 0x2545_F491_4F6C_DD1D;
+    for step in 0..num_requests + num_steps {
+        let action = if step < num_requests {
+            0
+        } else {
+            xorshift(&mut seed) % 11
+        };
+        match action {
+            0..=3 => {
+                let index = pagers.len();
+                let exclusive = xorshift(&mut seed) % 3 == 0;
+                let mode = if exclusive {
+                    lock::Mode::Exclusive
+                } else {
+                    lock::Mode::Shared
+                };
+                let mut pager = Box::pin(Pager::default());
+                assert!(lock.register_pager(&mut pager.as_mut(), mode, index % 2 == 0));
+                if model.queue.is_empty() && model.can_grant(exclusive) {
+                    assert_eq!(pager.as_mut().try_poll(), Ok(true));
+                    model.data += LockModel::acquired_count(exclusive);
+                    owners.push(exclusive);
+                    pagers.push(None);
+                } else {
+                    model.queue.push_back((index, exclusive));
+                    pagers.push(Some(pager));
+                }
+            }
+            4..=9 if !model.queue.is_empty() => {
+                // Cancel the head, the tail, the entry caching the head, one of the two entries
+                // that follow it, or any other entry.
+                let len = model.queue.len();
+                let cached = model
+                    .queue
+                    .iter()
+                    .position(|(index, _)| Some(*index) == cache_holder);
+                let position = match (action, cached) {
+                    (4, _) => 0,
+                    (5, _) => len - 1,
+                    (6..=8, Some(position)) => {
+                        (position + usize::try_from(action - 6).unwrap_or(0)).min(len - 1)
+                    }
+                    _ => usize::try_from(xorshift(&mut seed)).unwrap_or(0) % len,
+                };
+                let (index, _) = model.queue.remove(position).unwrap();
+                drop(pagers[index].take());
+                owners.extend(settle_granted(&lock, &mut model, &mut pagers, &mut seed));
+                cache_holder = model.queue.back().map(|(index, _)| *index);
+            }
+            _ => {
+                if let Some(exclusive) = owners.pop() {
+                    model.data -= LockModel::acquired_count(exclusive);
+                    assert!(if exclusive {
+                        lock.release_lock()
+                    } else {
+                        lock.release_share()
+                    });
+                    owners.extend(settle_granted(&lock, &mut model, &mut pagers, &mut seed));
+                    cache_holder = model.queue.back().map(|(index, _)| *index);
+                } else {
+                    assert!(model.queue.is_empty());
+                    assert!(lock.lock_sync());
+                    model.data = WaitQueue::DATA_MASK;
+                    owners.push(true);
+                }
+            }
+        }
+
+        // No waiting request is granted out of order.
+        let checked = if step % 64 == 0 { model.queue.len() } else { 1 };
+        for (index, _) in model.queue.iter().take(checked) {
+            let pager = pagers[*index].as_mut().unwrap();
+            assert_eq!(pager.as_mut().try_poll(), Err(pager::Error::NotReady));
+        }
+    }
+
+    while let Some(exclusive) = owners.pop() {
+        model.data -= LockModel::acquired_count(exclusive);
+        assert!(if exclusive {
+            lock.release_lock()
+        } else {
+            lock.release_share()
+        });
+        owners.extend(settle_granted(&lock, &mut model, &mut pagers, &mut seed));
+    }
+    assert!(model.queue.is_empty());
+    assert!(lock.is_free(Relaxed));
+}
+
+/// Asserts that a granted lock is held as expected, and then releases it.
+fn check_and_release(lock: &Lock, check: &AtomicUsize, exclusive: bool) {
+    if exclusive {
+        assert_eq!(check.fetch_add(usize::MAX, Relaxed), 0);
+        check.fetch_sub(usize::MAX, Relaxed);
+        assert!(lock.release_lock());
+    } else {
+        assert!(check.fetch_add(1, Relaxed) < Lock::MAX_SHARED_OWNERS);
+        check.fetch_sub(1, Relaxed);
+        assert!(lock.release_share());
+    }
+}
+
+#[test]
+fn wait_queue_concurrent_cancellation() {
+    let num_requests = if cfg!(miri) { 16 } else { 4096 };
+    let num_pushes = if cfg!(miri) { 16 } else { 4096 };
+    let num_iters = if cfg!(miri) { 4 } else { 256 };
+    let lock = Lock::new();
+    let check = AtomicUsize::new(0);
+    let head = AtomicUsize::new(0);
+    assert!(lock.lock_sync());
+    let requests: Vec<_> = (0..num_requests)
+        .map(|i| {
+            let mode = if i % 3 == 0 {
+                lock::Mode::Exclusive
+            } else {
+                lock::Mode::Shared
+            };
+            let mut pager = Box::pin(Pager::default());
+            assert!(lock.register_pager(&mut pager.as_mut(), mode, i % 2 == 0));
+            StdMutex::new(Some(pager))
+        })
+        .collect();
+
+    thread::scope(|scope| {
+        // Cancel the head, the tail, and entries in the middle of the original wait queue.
+        scope.spawn(|| {
+            let mut seed = 0x6A09_E667_F3BC_C908;
+            for i in 0..num_requests / 4 {
+                let head = head.load(Relaxed);
+                let index = match i % 3 {
+                    0 => head,
+                    1 => num_requests - 1 - i,
+                    _ => {
+                        head + usize::try_from(xorshift(&mut seed)).unwrap_or(0)
+                            % (num_requests - head)
+                    }
+                };
+                drop(requests[index].lock().unwrap().take());
+                thread::yield_now();
+            }
+        });
+
+        // Push requests at the tail; most of them are cancelled right away.
+        scope.spawn(|| {
+            let mut kept = Vec::new();
+            for i in 0..num_pushes {
+                let exclusive = i % 5 == 0;
+                let mode = if exclusive {
+                    lock::Mode::Exclusive
+                } else {
+                    lock::Mode::Shared
+                };
+                let mut pager = Box::pin(Pager::default());
+                assert!(lock.register_pager(&mut pager.as_mut(), mode, i % 2 == 0));
+                if i % 8 == 0 {
+                    kept.push((exclusive, pager));
+                }
+            }
+            for (exclusive, mut pager) in kept {
+                loop {
+                    if let Ok(acquired) = pager.as_mut().try_poll() {
+                        assert!(acquired);
+                        check_and_release(&lock, &check, exclusive);
+                        break;
+                    }
+                    thread::yield_now();
+                }
+            }
+        });
+
+        // Wait synchronously while the wait queue is being drained and modified.
+        for _ in 0..2 {
+            scope.spawn(|| {
+                for j in 0..num_iters {
+                    let exclusive = j % 3 == 0;
+                    assert!(if exclusive {
+                        lock.lock_sync()
+                    } else {
+                        lock.share_sync()
+                    });
+                    check_and_release(&lock, &check, exclusive);
+                }
+            });
+        }
+
+        // Drain the original wait queue in order.
+        assert!(lock.release_lock());
+        for (i, request) in requests.iter().enumerate() {
+            head.store(i, Relaxed);
+            loop {
+                let mut request = request.lock().unwrap();
+                let Some(pager) = request.as_mut() else {
+                    break;
+                };
+                if let Ok(acquired) = pager.as_mut().try_poll() {
+                    assert!(acquired);
+                    check_and_release(&lock, &check, i % 3 == 0);
+                    break;
+                }
+                drop(request);
+                thread::yield_now();
+            }
+        }
+    });
+
+    assert_eq!(check.load(Relaxed), 0);
+    assert!(lock.is_free(Relaxed));
+}
+
+#[test]
+fn wait_queue_retry() {
+    // A request pushed during a pass makes resetting the wait queue fail, and the old tail entry
+    // becomes the head of the next iteration.
+    let lock = Lock::new();
+    assert!(lock.lock_sync());
+    let mut pagers: Vec<_> = (0..6).map(|_| Box::pin(Pager::default())).collect();
+    for (i, pager) in pagers.iter_mut().enumerate() {
+        let mode = if i == 0 {
+            lock::Mode::Exclusive
+        } else {
+            lock::Mode::Shared
+        };
+        assert!(lock.register_pager(&mut pager.as_mut(), mode, i % 2 == 0));
+    }
+    // The first pass caches the head in the tail entry.
+    assert!(lock.release_lock());
+    assert_eq!(pagers[0].as_mut().try_poll(), Ok(true));
+
+    // Lock the wait queue as `release_lock` does, and push another request.
+    let state = SyncPrimitive::state(&lock);
+    let locked = state
+        .load(Relaxed)
+        .map_addr(|addr| (addr | WaitQueue::LOCKED_FLAG) - WaitQueue::DATA_MASK);
+    state.store(locked, Release);
+    pagers.push(Box::pin(Pager::default()));
+    assert!(lock.register_pager(&mut pagers[6].as_mut(), lock::Mode::Shared, false));
+    assert_ne!(state.load(Relaxed), locked);
+    lock.process_wait_queue(locked, null());
+    for pager in &mut pagers[1..] {
+        assert_eq!(pager.as_mut().try_poll(), Ok(true));
+    }
+    for _ in 1..pagers.len() {
+        assert!(lock.release_share());
+    }
+    assert!(lock.is_free(Relaxed));
+
+    for (num_requests, push) in [(3, false), (3, true), (4, false), (4, true)] {
+        // Permits released while the wait queue is locked make resetting the wait queue fail with
+        // three requests, and make unlocking the wait queue fail with four requests.
+        let semaphore = Semaphore::with_permits(0);
+        let mut pagers: Vec<_> = (0..num_requests)
+            .map(|_| Box::pin(Pager::default()))
+            .collect();
+        for (i, pager) in pagers.iter_mut().enumerate() {
+            assert!(semaphore.register_pager(&mut pager.as_mut(), 1, i % 2 == 0));
+        }
+        assert!(semaphore.release());
+        assert_eq!(pagers[0].as_mut().try_poll(), Ok(()));
+
+        // Lock the wait queue as `release_many(2)` does, release another permit in place, and
+        // optionally push another request.
+        let state = SyncPrimitive::state(&semaphore);
+        let locked = state
+            .load(Relaxed)
+            .map_addr(|addr| (addr | WaitQueue::LOCKED_FLAG) - 2);
+        state.store(locked.map_addr(|addr| addr - 1), Release);
+        if push {
+            pagers.push(Box::pin(Pager::default()));
+            assert!(semaphore.register_pager(&mut pagers[num_requests].as_mut(), 1, true));
+        }
+        semaphore.process_wait_queue(locked, null());
+        if push && num_requests == 4 {
+            // No permit is left for the request pushed during the pass.
+            assert_eq!(pagers[4].as_mut().try_poll(), Err(pager::Error::NotReady));
+            assert!(semaphore.release());
+        }
+        for pager in &mut pagers[1..] {
+            assert_eq!(pager.as_mut().try_poll(), Ok(()));
+        }
+        let available = semaphore.available_permits(Relaxed);
+        assert_eq!(available, usize::from(num_requests == 3 && !push));
+        assert!(semaphore.release_many(Semaphore::MAX_PERMITS - available));
+        assert_eq!(semaphore.available_permits(Relaxed), Semaphore::MAX_PERMITS);
     }
 }

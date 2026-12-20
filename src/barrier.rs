@@ -255,7 +255,7 @@ impl Barrier {
                         } else {
                             WaitQueue::to_entry_ptr(anchor_ptr)
                         };
-                        Entry::iter_forward(completed_entries, false, |_, _| {
+                        Entry::iter_forward(completed_entries, |_, _| {
                             count += 1;
                             false
                         });

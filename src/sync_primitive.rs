@@ -128,7 +128,9 @@ pub(crate) trait SyncPrimitive: Sized {
 
     /// The tail entry of the wait queue is either reset or stays the same.
     ///
-    /// Reuses a head found during cancellation while the queue is locked.
+    /// Reuses a head found during cancellation while the queue is locked. Before the queue is
+    /// unlocked with entries remaining, the head is cached in the tail entry that the iteration
+    /// started from; the next pass only visits entries pushed since then.
     #[allow(clippy::too_many_lines)]
     fn process_wait_queue(&self, mut state: *mut (), mut head_entry_ptr: *const Entry) {
         let mut async_entries: *const Entry = null();
@@ -142,10 +144,7 @@ pub(crate) trait SyncPrimitive: Sized {
             let anchor_ptr = WaitQueue::to_anchor_ptr(state);
             let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
             if head_entry_ptr.is_null() {
-                Entry::iter_forward(tail_entry_ptr, true, |entry_ptr, next_entry| {
-                    head_entry_ptr = entry_ptr;
-                    next_entry.is_null()
-                });
+                head_entry_ptr = Entry::find_head(tail_entry_ptr);
             } else {
                 Entry::set_prev_ptr(tail_entry_ptr);
             }
@@ -204,6 +203,8 @@ pub(crate) trait SyncPrimitive: Sized {
 
             #[allow(deprecated)]
             if !reset_failed && !unlocked {
+                // Entries remain in the wait queue: cache the head before unlocking it.
+                Entry::entry_ref(tail_entry_ptr).cache_head_ptr(head_entry_ptr);
                 unlocked = self
                     .state()
                     .fetch_update(AcqRel, Acquire, |new_state| {
@@ -220,6 +221,10 @@ pub(crate) trait SyncPrimitive: Sized {
                         }
                     })
                     .is_ok();
+                if !unlocked {
+                    // The head is passed to the next iteration.
+                    Entry::entry_ref(tail_entry_ptr).update_prev_entry_ptr(null());
+                }
             }
 
             #[allow(deprecated)]
@@ -235,7 +240,7 @@ pub(crate) trait SyncPrimitive: Sized {
 
             let (mut async_head, mut async_tail): (*const Entry, *const Entry) = (null(), null());
             let mut tail_skipped = false;
-            Entry::iter_forward(resolved_entry_ptr, false, |entry_ptr, _| {
+            Entry::iter_forward(resolved_entry_ptr, |entry_ptr, _| {
                 let entry = Entry::entry_ref(entry_ptr);
                 if entry.is_sync() {
                     // Synchronous entries can be signalled immediately.
@@ -269,12 +274,15 @@ pub(crate) trait SyncPrimitive: Sized {
     }
 
     /// Removes a wait queue entry from the wait queue.
+    ///
+    /// Returns the head of the wait queue if it is known after the removal; the cached head is
+    /// consumed if iteration reaches the entry caching it.
     fn remove_wait_queue_entry(
         &self,
         mut state: *mut (),
         entry_ptr_to_remove: *const Entry,
     ) -> (*mut (), bool, *const Entry) {
-        let mut result = Ok((state, false, null()));
+        let mut head_entry_ptr: *const Entry = null();
 
         loop {
             debug_assert_eq!(
@@ -285,14 +293,28 @@ pub(crate) trait SyncPrimitive: Sized {
 
             let anchor_ptr = WaitQueue::to_anchor_ptr(state);
             let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);
-            Entry::iter_forward(tail_entry_ptr, true, |entry_ptr, next_entry_ptr| {
+            let cached_head_ptr = Entry::entry_ref(tail_entry_ptr).take_cached_head_ptr();
+            if !cached_head_ptr.is_null() {
+                head_entry_ptr = cached_head_ptr;
+            }
+
+            let mut result = None;
+            Entry::iter_forward(tail_entry_ptr, |entry_ptr, next_entry_ptr| {
+                if next_entry_ptr.is_null() {
+                    head_entry_ptr = entry_ptr;
+                } else {
+                    let cached_head_ptr = Entry::link_prev_ptr(entry_ptr, next_entry_ptr);
+                    if !cached_head_ptr.is_null() {
+                        head_entry_ptr = cached_head_ptr;
+                    }
+                }
                 if entry_ptr == entry_ptr_to_remove {
                     // Found the entry to remove.
                     let prev_entry_ptr = Entry::entry_ref(entry_ptr).prev_entry_ptr();
                     if !next_entry_ptr.is_null() {
                         Entry::entry_ref(next_entry_ptr).update_prev_entry_ptr(prev_entry_ptr);
                     }
-                    result = if !prev_entry_ptr.is_null() {
+                    result = Some(if !prev_entry_ptr.is_null() {
                         // Successfully unlinked the target entry without updating the state.
                         Entry::entry_ref(prev_entry_ptr).update_next_entry_anchor_ptr(
                             Entry::entry_ref(entry_ptr).next_entry_anchor_ptr(),
@@ -300,7 +322,7 @@ pub(crate) trait SyncPrimitive: Sized {
                         let head_ptr = if next_entry_ptr.is_null() {
                             prev_entry_ptr
                         } else {
-                            null()
+                            head_entry_ptr
                         };
                         Ok((state, true, head_ptr))
                     } else if !next_entry_ptr.is_null() {
@@ -320,14 +342,14 @@ pub(crate) trait SyncPrimitive: Sized {
 
                         self.state()
                             .compare_exchange(state, next_state, AcqRel, Acquire)
-                            .map(|_| (next_state, true, null()))
+                            .map(|_| (next_state, true, head_entry_ptr))
                     } else {
                         // Reset the wait queue and unlock.
                         let next_state = state.map_addr(|addr| addr & WaitQueue::DATA_MASK);
                         self.state()
                             .compare_exchange(state, next_state, AcqRel, Acquire)
                             .map(|_| (next_state, true, null()))
-                    };
+                    });
                     true
                 } else {
                     false
@@ -335,8 +357,10 @@ pub(crate) trait SyncPrimitive: Sized {
             });
 
             match result {
-                Ok((state, removed, head)) => return (state, removed, head),
-                Err(new_state) => state = new_state,
+                // The entry is not in the wait queue, and iteration has reached the head.
+                None => return (state, false, head_entry_ptr),
+                Some(Ok((state, removed, head))) => return (state, removed, head),
+                Some(Err(new_state)) => state = new_state,
             }
         }
     }

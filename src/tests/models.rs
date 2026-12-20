@@ -1,6 +1,6 @@
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::task::{Context, Poll, Wake, Waker};
 
 use loom::sync::atomic::{AtomicBool, AtomicUsize};
@@ -9,6 +9,7 @@ use loom::thread::{spawn, yield_now};
 use crate::gate;
 use crate::lock::Mode;
 use crate::opcode::Opcode;
+use crate::sync_primitive::SyncPrimitive;
 use crate::wait_queue::{Completion, Entry, WaitQueue};
 use crate::{Barrier, Gate, Lock, Pager, Semaphore};
 
@@ -413,5 +414,117 @@ fn wait_queue_helper() {
             Entry::entry_ref(second.entry_ptr()).try_consume_result(),
             Some(0)
         );
+    });
+}
+
+/// Acquires an exclusive lock as [`Lock::lock_sync`] does, but pushes the wait queue entry without
+/// spinning first, since a spinning thread is not scheduled until the other threads are blocked.
+fn lock_without_spinning(lock: &Lock) {
+    let wait_queue = pin!(WaitQueue::default());
+    wait_queue.as_ref().construct(lock, Opcode::Exclusive, true);
+    let not_acquired = |state: *mut ()| state.addr() != 0;
+    let state = lock.state().load(Acquire);
+    if not_acquired(state)
+        && lock.try_push_wait_queue_entry(wait_queue.as_ref(), state, not_acquired)
+    {
+        assert_eq!(
+            Entry::entry_ref(wait_queue.entry_ptr()).poll_result_sync(),
+            0
+        );
+    } else {
+        assert!(lock.lock_sync());
+    }
+}
+
+#[test]
+fn wait_queue_push_during_pass() {
+    loom::model(|| {
+        let lock = Arc::new(Lock::default());
+        assert!(lock.lock_sync());
+        let mut first = Box::pin(Pager::default());
+        let mut second = Box::pin(Pager::default());
+        assert!(lock.register_pager(&mut first.as_mut(), Mode::Exclusive, false));
+        assert!(lock.register_pager(&mut second.as_mut(), Mode::Exclusive, true));
+
+        // The first pass grants `first` and caches the head in `second`.
+        assert!(lock.release_lock());
+        assert_eq!(first.as_mut().try_poll(), Ok(true));
+        let push = {
+            let lock = lock.clone();
+            spawn(move || {
+                lock_without_spinning(&lock);
+                assert!(lock.release_lock());
+            })
+        };
+        assert!(lock.release_lock());
+        assert_eq!(second.as_mut().try_poll(), Ok(true));
+        assert!(lock.release_lock());
+        push.join().unwrap();
+        assert!(lock.is_free(Relaxed));
+    });
+}
+
+#[test]
+fn wait_queue_cancel_during_pass() {
+    for cancel_tail in [false, true] {
+        loom::model(move || {
+            let lock = Arc::new(Lock::default());
+            assert!(lock.lock_sync());
+            let mut pagers: Vec<_> = (0..3).map(|_| Box::pin(Pager::default())).collect();
+            for (i, pager) in pagers.iter_mut().enumerate() {
+                assert!(lock.register_pager(&mut pager.as_mut(), Mode::Exclusive, i == 1));
+            }
+
+            // The first pass grants the first request and caches the head in the tail entry.
+            assert!(lock.release_lock());
+            assert_eq!(pagers[0].as_mut().try_poll(), Ok(true));
+            let release = {
+                let lock = lock.clone();
+                spawn(move || assert!(lock.release_lock()))
+            };
+            // Cancel the head, or the tail entry caching the head, while the queue is processed.
+            drop(pagers.remove(if cancel_tail { 2 } else { 1 }));
+            release.join().unwrap();
+            assert_eq!(pagers[1].as_mut().try_poll(), Ok(true));
+            assert!(lock.release_lock());
+            assert!(lock.is_free(Relaxed));
+        });
+    }
+}
+
+#[test]
+fn wait_queue_cancel_and_push_during_pass() {
+    // Three threads: bound preemptions unless `LOOM_MAX_PREEMPTIONS` is set.
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound.get_or_insert(3);
+    builder.check(|| {
+        let lock = Arc::new(Lock::default());
+        assert!(lock.lock_sync());
+        let mut pagers: Vec<_> = (0..3).map(|_| Box::pin(Pager::default())).collect();
+        for pager in &mut pagers {
+            assert!(lock.register_pager(&mut pager.as_mut(), Mode::Exclusive, false));
+        }
+
+        // The first pass grants the first request and caches the head in the tail entry.
+        assert!(lock.release_lock());
+        assert_eq!(pagers[0].as_mut().try_poll(), Ok(true));
+        let release = {
+            let lock = lock.clone();
+            spawn(move || assert!(lock.release_lock()))
+        };
+        let push = {
+            let lock = lock.clone();
+            spawn(move || {
+                lock_without_spinning(&lock);
+                assert!(lock.release_lock());
+            })
+        };
+        // Cancel the tail entry caching the head while the queue is processed and pushed to.
+        drop(pagers.remove(2));
+        release.join().unwrap();
+        assert_eq!(pagers[1].as_mut().try_poll(), Ok(true));
+        assert!(lock.release_lock());
+        push.join().unwrap();
+        assert!(lock.is_free(Relaxed));
     });
 }
