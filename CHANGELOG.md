@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.8
+
+* Optimize wait queue handling: [`#8`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/8) by [`earnifysu`](https://github.com/earnifysu)
+
 ## 5.6.7 
 
 * Fix `Future` cancellation deadlocks when a waker notification or `Waker::drop` cancels another waiter.

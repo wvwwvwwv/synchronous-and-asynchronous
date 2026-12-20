@@ -1505,6 +1505,7 @@ fn cancel_recursive() {
     }
 }
 
+/// TODO before release: tests are too verbose; simplify them.
 /// Returns the next value of a deterministic pseudo-random sequence.
 fn xorshift(seed: &mut u64) -> u64 {
     *seed ^= *seed << 13;

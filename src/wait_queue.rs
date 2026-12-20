@@ -60,7 +60,10 @@ pub(crate) struct WaitQueue {
 pub(crate) struct Entry {
     /// Points to the entry anchor that precedes this entry.
     next_entry_anchor_ptr: AtomicPtr<u64>,
-    /// Points to the entry that follows this entry, or caches the head of the wait queue.
+    /// Points to the entry that follows this entry or the head of the wait queue.
+    ///
+    /// If the latter, implying that the entry has no previous entry, [`Self::HEAD_PTR`] is set to
+    /// the pointer.
     prev_entry_ptr: AtomicPtr<Self>,
     /// Operation type.
     opcode: Opcode,
@@ -411,17 +414,31 @@ impl Entry {
     /// Indicates that a [`Completion`] is borrowed for cooperative [`Entry`] list processing.
     const COMPLETION_BORROWED: u16 = 1_u16 << (u8::BITS + 4);
 
-    /// Indicates that `prev_entry_ptr` caches the head of the wait queue.
-    ///
-    /// Only an entry without a previous entry caches the head, and entries are aligned to eight
-    /// bytes. A detached entry never exposes the cache: [`Completion::prepare`] overwrites it
-    /// before setting [`Self::COMPLETION_SET`].
-    const HEAD_CACHED: usize = 1;
+    /// Indicates that the `prev_entry_ptr` field points to the head of the wait queue.
+    const HEAD_PTR: usize = 1;
 
     /// Returns a reference to the [`Entry`].
     #[inline]
     pub(crate) const fn entry_ref<'e>(entry_ptr: *const Entry) -> &'e Entry {
         unsafe { &(*entry_ptr) }
+    }
+
+    /// Indicates whether the entry is monitored synchronously.
+    #[inline]
+    pub(crate) const fn is_sync(&self) -> bool {
+        matches!(&self.monitor, Monitor::Sync(_))
+    }
+
+    /// Returns the operation code.
+    #[inline]
+    pub(crate) const fn opcode(&self) -> Opcode {
+        self.opcode
+    }
+
+    /// Returns the corresponding synchronization primitive reference.
+    #[inline]
+    pub(crate) fn sync_primitive_ref<S: SyncPrimitive>(&self) -> &S {
+        unsafe { self.addr.load(Acquire).cast::<S>().as_ref().unwrap() }
     }
 
     /// Returns a pointer to the [`WaitQueue`] derived from the entry pointer.
@@ -453,13 +470,10 @@ impl Entry {
     }
 
     /// Gets a pointer to the previous entry.
-    ///
-    /// The previous entry is the one that follows this entry. A cached head is not a previous
-    /// entry.
     #[inline]
     pub(crate) fn prev_entry_ptr(&self) -> *const Self {
         let prev_entry_ptr = self.prev_entry_ptr.load(Acquire);
-        if prev_entry_ptr.addr() & Self::HEAD_CACHED == 0 {
+        if prev_entry_ptr.addr() & Self::HEAD_PTR == 0 {
             prev_entry_ptr
         } else {
             null()
@@ -484,87 +498,51 @@ impl Entry {
             .store(prev_entry_ptr.cast_mut(), Release);
     }
 
-    /// Caches the head of the wait queue in an entry that has no previous entry.
-    ///
-    /// The next pass over the wait queue stops at this entry instead of iterating up to the head.
+    /// Sets the head entry pointer of the wait queue.
     #[inline]
-    pub(crate) fn cache_head_ptr(&self, head_entry_ptr: *const Self) {
+    pub(crate) fn set_head_ptr(&self, head_entry_ptr: *const Self) {
         debug_assert!(self.prev_entry_ptr.load(Relaxed).is_null());
+        debug_assert_eq!(head_entry_ptr.addr() & Self::HEAD_PTR, 0);
+
         self.prev_entry_ptr.store(
             head_entry_ptr
                 .cast_mut()
-                .map_addr(|addr| addr | Self::HEAD_CACHED),
+                .map_addr(|addr| addr | Self::HEAD_PTR),
             Release,
         );
     }
 
-    /// Takes the head of the wait queue cached in the entry.
-    ///
-    /// Returns a null pointer if the entry does not cache the head.
+    /// Unsets the head entry pointer and returns it.
     #[inline]
-    pub(crate) fn take_cached_head_ptr(&self) -> *const Self {
-        let head_entry_ptr = Self::to_cached_head_ptr(self.prev_entry_ptr.load(Acquire));
+    pub(crate) fn unset_head_ptr(&self) -> *const Self {
+        let head_entry_ptr = Self::to_head_ptr(self.prev_entry_ptr.load(Acquire));
         if !head_entry_ptr.is_null() {
             self.prev_entry_ptr.store(null_mut(), Release);
         }
         head_entry_ptr
     }
 
-    /// Sets `entry_ptr` as the previous entry of `next_entry_ptr`.
-    ///
-    /// Returns the head of the wait queue if `next_entry_ptr` cached it; the cache is consumed.
-    #[inline]
-    pub(crate) fn link_prev_ptr(
-        entry_ptr: *const Self,
-        next_entry_ptr: *const Self,
-    ) -> *const Self {
-        let next_entry = Self::entry_ref(next_entry_ptr);
-        let head_entry_ptr = Self::to_cached_head_ptr(next_entry.prev_entry_ptr.load(Acquire));
-        next_entry.update_prev_entry_ptr(entry_ptr);
-        head_entry_ptr
-    }
-
     /// Detaches the head of the wait queue, and returns the new head.
-    ///
-    /// The head must have a previous entry.
     #[inline]
     pub(crate) fn unlink_head(head_entry_ptr: *const Self) -> *const Self {
         let prev_entry_ptr = Self::entry_ref(head_entry_ptr).prev_entry_ptr();
         debug_assert!(!prev_entry_ptr.is_null());
+
         Self::entry_ref(prev_entry_ptr).update_next_entry_anchor_ptr(null());
         prev_entry_ptr
     }
 
-    /// Converts a `prev_entry_ptr` value into the cached head, or a null pointer.
+    /// Sets a pointer to the previous entry and returns any cached head pointer.
     #[inline]
-    fn to_cached_head_ptr(prev_entry_ptr: *mut Self) -> *const Self {
-        if prev_entry_ptr.addr() & Self::HEAD_CACHED == 0 {
-            null()
-        } else {
-            prev_entry_ptr.map_addr(|addr| addr & !Self::HEAD_CACHED)
-        }
-    }
-
-    /// Indicates whether the entry is monitored synchronously.
-    #[inline]
-    pub(crate) const fn is_sync(&self) -> bool {
-        matches!(&self.monitor, Monitor::Sync(_))
-    }
-
-    /// Returns the operation code.
-    #[inline]
-    pub(crate) const fn opcode(&self) -> Opcode {
-        self.opcode
-    }
-
-    /// Returns the corresponding synchronization primitive reference.
-    #[inline]
-    pub(crate) fn sync_primitive_ref<S: SyncPrimitive>(&self) -> &S {
-        unsafe { self.addr.load(Acquire).cast::<S>().as_ref().unwrap() }
+    pub(crate) fn set_prev_ptr(entry_ptr: *const Self, next_entry_ptr: *const Self) -> *const Self {
+        let next_entry = Self::entry_ref(next_entry_ptr);
+        let head_entry_ptr = Self::to_head_ptr(next_entry.prev_entry_ptr.load(Acquire));
+        next_entry.update_prev_entry_ptr(entry_ptr);
+        head_entry_ptr
     }
 
     /// Sets a pointer to the previous entry on each entry by forward-iterating over entries.
-    pub(crate) fn set_prev_ptr(tail_entry_ptr: *const Self) {
+    pub(crate) fn iter_set_prev_ptr(tail_entry_ptr: *const Self) {
         let mut entry_ptr = tail_entry_ptr;
         while !entry_ptr.is_null() {
             entry_ptr = {
@@ -588,18 +566,18 @@ impl Entry {
     /// Sets a pointer to the previous entry on each entry by forward-iterating over entries, and
     /// returns the head of the wait queue.
     ///
-    /// Iteration stops at the entry caching the head; therefore, only entries that have been pushed
-    /// since the head was cached are visited.
+    /// Iteration stops at the entry pointing to a head entry; therefore, only entries that have
+    /// been pushed since the head was cached are visited.
     #[inline]
-    pub(crate) fn find_head(tail_entry_ptr: *const Self) -> *const Self {
+    pub(crate) fn iter_set_prev_ptr_find_head(tail_entry_ptr: *const Self) -> *const Self {
         let mut entry_ptr = tail_entry_ptr;
-        let mut head_entry_ptr = Self::entry_ref(entry_ptr).take_cached_head_ptr();
+        let mut head_entry_ptr = Self::entry_ref(entry_ptr).unset_head_ptr();
         while head_entry_ptr.is_null() {
             let next_entry_ptr = Self::entry_ref(entry_ptr).next_entry_ptr();
             if next_entry_ptr.is_null() {
                 return entry_ptr;
             }
-            head_entry_ptr = Self::link_prev_ptr(entry_ptr, next_entry_ptr);
+            head_entry_ptr = Self::set_prev_ptr(entry_ptr, next_entry_ptr);
             entry_ptr = next_entry_ptr;
         }
         head_entry_ptr
@@ -934,6 +912,16 @@ impl Entry {
                 // Retry result polling even if thread-handle initialization fails.
                 spin_loop();
             }
+        }
+    }
+
+    /// Converts a [`Self::prev_entry_ptr`] value into a head pointer.
+    #[inline]
+    fn to_head_ptr(prev_entry_ptr: *mut Self) -> *const Self {
+        if prev_entry_ptr.addr() & Self::HEAD_PTR == 0 {
+            null()
+        } else {
+            prev_entry_ptr.map_addr(|addr| addr & !Self::HEAD_PTR)
         }
     }
 }

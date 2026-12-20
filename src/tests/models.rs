@@ -13,6 +13,24 @@ use crate::sync_primitive::SyncPrimitive;
 use crate::wait_queue::{Completion, Entry, WaitQueue};
 use crate::{Barrier, Gate, Lock, Pager, Semaphore};
 
+/// Acquires an exclusive lock using low-level [`SyncPrimitive`] methods without spinning.
+fn lock_direct(lock: &Lock) {
+    let wait_queue = pin!(WaitQueue::default());
+    wait_queue.as_ref().construct(lock, Opcode::Exclusive, true);
+    let not_acquired = |state: *mut ()| state.addr() != 0;
+    let state = lock.state().load(Acquire);
+    if not_acquired(state)
+        && lock.try_push_wait_queue_entry(wait_queue.as_ref(), state, not_acquired)
+    {
+        assert_eq!(
+            Entry::entry_ref(wait_queue.entry_ptr()).poll_result_sync(),
+            0
+        );
+    } else {
+        assert!(lock.lock_sync());
+    }
+}
+
 #[test]
 fn lock_shared() {
     loom::model(|| {
@@ -417,27 +435,8 @@ fn wait_queue_helper() {
     });
 }
 
-/// Acquires an exclusive lock as [`Lock::lock_sync`] does, but pushes the wait queue entry without
-/// spinning first, since a spinning thread is not scheduled until the other threads are blocked.
-fn lock_without_spinning(lock: &Lock) {
-    let wait_queue = pin!(WaitQueue::default());
-    wait_queue.as_ref().construct(lock, Opcode::Exclusive, true);
-    let not_acquired = |state: *mut ()| state.addr() != 0;
-    let state = lock.state().load(Acquire);
-    if not_acquired(state)
-        && lock.try_push_wait_queue_entry(wait_queue.as_ref(), state, not_acquired)
-    {
-        assert_eq!(
-            Entry::entry_ref(wait_queue.entry_ptr()).poll_result_sync(),
-            0
-        );
-    } else {
-        assert!(lock.lock_sync());
-    }
-}
-
 #[test]
-fn wait_queue_push_during_pass() {
+fn wait_queue_push() {
     loom::model(|| {
         let lock = Arc::new(Lock::default());
         assert!(lock.lock_sync());
@@ -446,13 +445,13 @@ fn wait_queue_push_during_pass() {
         assert!(lock.register_pager(&mut first.as_mut(), Mode::Exclusive, false));
         assert!(lock.register_pager(&mut second.as_mut(), Mode::Exclusive, true));
 
-        // The first pass grants `first` and caches the head in `second`.
+        // Grant the first request and cache the head in the second entry.
         assert!(lock.release_lock());
         assert_eq!(first.as_mut().try_poll(), Ok(true));
         let push = {
             let lock = lock.clone();
             spawn(move || {
-                lock_without_spinning(&lock);
+                lock_direct(&lock);
                 assert!(lock.release_lock());
             })
         };
@@ -465,7 +464,7 @@ fn wait_queue_push_during_pass() {
 }
 
 #[test]
-fn wait_queue_cancel_during_pass() {
+fn wait_queue_cancel() {
     for cancel_tail in [false, true] {
         loom::model(move || {
             let lock = Arc::new(Lock::default());
@@ -475,7 +474,7 @@ fn wait_queue_cancel_during_pass() {
                 assert!(lock.register_pager(&mut pager.as_mut(), Mode::Exclusive, i == 1));
             }
 
-            // The first pass grants the first request and caches the head in the tail entry.
+            // Grant the first request and cache the head in the tail entry.
             assert!(lock.release_lock());
             assert_eq!(pagers[0].as_mut().try_poll(), Ok(true));
             let release = {
@@ -493,8 +492,7 @@ fn wait_queue_cancel_during_pass() {
 }
 
 #[test]
-fn wait_queue_cancel_and_push_during_pass() {
-    // Three threads: bound preemptions unless `LOOM_MAX_PREEMPTIONS` is set.
+fn wait_queue_cancel_and_push() {
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound.get_or_insert(3);
     for cancel_head in [false, true] {
@@ -506,7 +504,7 @@ fn wait_queue_cancel_and_push_during_pass() {
                 assert!(lock.register_pager(&mut pager.as_mut(), Mode::Exclusive, false));
             }
 
-            // The first pass grants the first request and caches the head in the tail entry.
+            // Grant the first request and cache the head in the tail entry.
             assert!(lock.release_lock());
             assert_eq!(pagers[0].as_mut().try_poll(), Ok(true));
             let release = {
@@ -516,12 +514,11 @@ fn wait_queue_cancel_and_push_during_pass() {
             let push = {
                 let lock = lock.clone();
                 spawn(move || {
-                    lock_without_spinning(&lock);
+                    lock_direct(&lock);
                     assert!(lock.release_lock());
                 })
             };
-            // Cancel the head, or the tail entry caching the head, while the queue is processed
-            // and pushed to.
+            // Cancel the head, or the tail entry caching the head, while the queue is in use.
             drop(pagers.remove(if cancel_head { 1 } else { 2 }));
             release.join().unwrap();
             assert_eq!(pagers[1].as_mut().try_poll(), Ok(true));

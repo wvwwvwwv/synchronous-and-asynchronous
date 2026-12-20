@@ -45,7 +45,6 @@ fn register_drop_pager(c: &mut Criterion) {
             assert!(semaphore.register_pager(&mut waiting, 1, true));
             let start = Instant::now();
             for _ in 0..iters {
-                // Queue another pager and cancel it by dropping it.
                 let mut cancelled = pin!(Pager::default());
                 assert!(semaphore.register_pager(&mut cancelled, 1, false));
             }
