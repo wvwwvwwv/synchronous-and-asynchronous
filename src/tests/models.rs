@@ -497,34 +497,37 @@ fn wait_queue_cancel_and_push_during_pass() {
     // Three threads: bound preemptions unless `LOOM_MAX_PREEMPTIONS` is set.
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound.get_or_insert(3);
-    builder.check(|| {
-        let lock = Arc::new(Lock::default());
-        assert!(lock.lock_sync());
-        let mut pagers: Vec<_> = (0..3).map(|_| Box::pin(Pager::default())).collect();
-        for pager in &mut pagers {
-            assert!(lock.register_pager(&mut pager.as_mut(), Mode::Exclusive, false));
-        }
+    for cancel_head in [false, true] {
+        builder.check(move || {
+            let lock = Arc::new(Lock::default());
+            assert!(lock.lock_sync());
+            let mut pagers: Vec<_> = (0..3).map(|_| Box::pin(Pager::default())).collect();
+            for pager in &mut pagers {
+                assert!(lock.register_pager(&mut pager.as_mut(), Mode::Exclusive, false));
+            }
 
-        // The first pass grants the first request and caches the head in the tail entry.
-        assert!(lock.release_lock());
-        assert_eq!(pagers[0].as_mut().try_poll(), Ok(true));
-        let release = {
-            let lock = lock.clone();
-            spawn(move || assert!(lock.release_lock()))
-        };
-        let push = {
-            let lock = lock.clone();
-            spawn(move || {
-                lock_without_spinning(&lock);
-                assert!(lock.release_lock());
-            })
-        };
-        // Cancel the tail entry caching the head while the queue is processed and pushed to.
-        drop(pagers.remove(2));
-        release.join().unwrap();
-        assert_eq!(pagers[1].as_mut().try_poll(), Ok(true));
-        assert!(lock.release_lock());
-        push.join().unwrap();
-        assert!(lock.is_free(Relaxed));
-    });
+            // The first pass grants the first request and caches the head in the tail entry.
+            assert!(lock.release_lock());
+            assert_eq!(pagers[0].as_mut().try_poll(), Ok(true));
+            let release = {
+                let lock = lock.clone();
+                spawn(move || assert!(lock.release_lock()))
+            };
+            let push = {
+                let lock = lock.clone();
+                spawn(move || {
+                    lock_without_spinning(&lock);
+                    assert!(lock.release_lock());
+                })
+            };
+            // Cancel the head, or the tail entry caching the head, while the queue is processed
+            // and pushed to.
+            drop(pagers.remove(if cancel_head { 1 } else { 2 }));
+            release.join().unwrap();
+            assert_eq!(pagers[1].as_mut().try_poll(), Ok(true));
+            assert!(lock.release_lock());
+            push.join().unwrap();
+            assert!(lock.is_free(Relaxed));
+        });
+    }
 }

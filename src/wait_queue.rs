@@ -524,6 +524,17 @@ impl Entry {
         head_entry_ptr
     }
 
+    /// Detaches the head of the wait queue, and returns the new head.
+    ///
+    /// The head must have a previous entry.
+    #[inline]
+    pub(crate) fn unlink_head(head_entry_ptr: *const Self) -> *const Self {
+        let prev_entry_ptr = Self::entry_ref(head_entry_ptr).prev_entry_ptr();
+        debug_assert!(!prev_entry_ptr.is_null());
+        Self::entry_ref(prev_entry_ptr).update_next_entry_anchor_ptr(null());
+        prev_entry_ptr
+    }
+
     /// Converts a `prev_entry_ptr` value into the cached head, or a null pointer.
     #[inline]
     fn to_cached_head_ptr(prev_entry_ptr: *mut Self) -> *const Self {

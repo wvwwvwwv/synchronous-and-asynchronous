@@ -276,7 +276,8 @@ pub(crate) trait SyncPrimitive: Sized {
     /// Removes a wait queue entry from the wait queue.
     ///
     /// Returns the head of the wait queue if it is known after the removal; the cached head is
-    /// consumed if iteration reaches the entry caching it.
+    /// consumed if iteration reaches the entry caching it, and if the entry to remove is the cached
+    /// head, iteration stops there.
     fn remove_wait_queue_entry(
         &self,
         mut state: *mut (),
@@ -296,6 +297,10 @@ pub(crate) trait SyncPrimitive: Sized {
             let cached_head_ptr = Entry::entry_ref(tail_entry_ptr).take_cached_head_ptr();
             if !cached_head_ptr.is_null() {
                 head_entry_ptr = cached_head_ptr;
+                if head_entry_ptr == entry_ptr_to_remove && head_entry_ptr != tail_entry_ptr {
+                    // Entries up to the cached head are linked: no need to iterate over them.
+                    return (state, true, Entry::unlink_head(head_entry_ptr));
+                }
             }
 
             let mut result = None;
@@ -306,6 +311,11 @@ pub(crate) trait SyncPrimitive: Sized {
                     let cached_head_ptr = Entry::link_prev_ptr(entry_ptr, next_entry_ptr);
                     if !cached_head_ptr.is_null() {
                         head_entry_ptr = cached_head_ptr;
+                        if head_entry_ptr == entry_ptr_to_remove {
+                            // Entries up to the cached head are linked: no need to iterate over them.
+                            result = Some(Ok((state, true, Entry::unlink_head(head_entry_ptr))));
+                            return true;
+                        }
                     }
                 }
                 if entry_ptr == entry_ptr_to_remove {
