@@ -590,6 +590,7 @@ impl Entry {
     ///
     /// Iteration stops at the entry caching the head; therefore, only entries that have been pushed
     /// since the head was cached are visited.
+    #[inline]
     pub(crate) fn find_head(tail_entry_ptr: *const Self) -> *const Self {
         let mut entry_ptr = tail_entry_ptr;
         let mut head_entry_ptr = Self::entry_ref(entry_ptr).take_cached_head_ptr();
@@ -607,6 +608,7 @@ impl Entry {
     /// Forward-iterates over entries, calling the supplied closure for each entry.
     ///
     /// Stops iteration if the closure returns `true`.
+    #[inline]
     pub(crate) fn iter_forward<F: FnMut(*const Self, *const Self) -> bool>(
         tail_entry_ptr: *const Self,
         mut f: F,
