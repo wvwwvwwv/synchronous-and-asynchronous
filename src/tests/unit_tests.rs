@@ -1719,7 +1719,7 @@ fn wait_queue_concurrent_cancellation() {
                 let index = match i % 3 {
                     0 => head,
                     1 => num_requests - 1 - i,
-                    _ => head + (i ^ 0x6A09_E667_F3BC_C908) % (num_requests - head),
+                    _ => head + (i ^ 0xB2C5_F2BB) % (num_requests - head),
                 };
                 drop(requests[index].lock().unwrap().take());
                 thread::yield_now();
