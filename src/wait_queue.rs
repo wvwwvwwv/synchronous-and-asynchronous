@@ -344,15 +344,15 @@ impl WaitQueue {
                 spin_loop();
             }
             let result = pred();
-            if check(&result)
+            if cfg!(feature = "loom")
+                || check(&result)
                 || timer_start.as_ref().is_some_and(|t| t.elapsed() > duration)
-                || cfg!(feature = "loom")
             {
                 return result;
             }
             spin_count = (spin_count * 2).min(max_spin_count);
             if spin_count == timer_start_count && timer_start.is_none() {
-                // At the cap, every following batch has this size: do not restart the timer.
+                // At the timer start count: do not restart the timer in later batches.
                 timer_start = Some(Instant::now());
             }
         }

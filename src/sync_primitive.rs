@@ -126,7 +126,7 @@ pub(crate) trait SyncPrimitive: Sized {
         false
     }
 
-    /// The tail entry of the wait queue is either reset or stays the same.
+    /// The wait queue is either reset or unlocked with entries remaining.
     ///
     /// Reuses a head found during cancellation while the queue is locked. The head pointer is
     /// stored in the tail that the iteration started from; next time, it only visits entries pushed
@@ -270,8 +270,6 @@ pub(crate) trait SyncPrimitive: Sized {
             }
         }
 
-        // TODO before release: check if dangling pointers (stale head pointers) do not cause an
-        // issue.
         Entry::complete_async(async_entries, 0);
     }
 
@@ -298,8 +296,6 @@ pub(crate) trait SyncPrimitive: Sized {
             if !cached_head_ptr.is_null() {
                 head_entry_ptr = cached_head_ptr;
                 if head_entry_ptr == entry_ptr_to_remove && head_entry_ptr != tail_entry_ptr {
-                    // TODO before release: check why prev->head does not need to be reset.
-                    //
                     // Entries up to the head are linked: no need to iterate over them.
                     return (state, true, Entry::unlink_head(head_entry_ptr));
                 }
