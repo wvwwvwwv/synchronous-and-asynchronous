@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.9
+
+* Reduce asynchronous spin-backoff from 32us to 1us.
+
 ## 5.6.8
 
 * Optimize wait queue handling: [`#8`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/8) by [`earnifysu`](https://github.com/earnifysu)

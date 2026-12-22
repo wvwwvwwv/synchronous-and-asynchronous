@@ -205,6 +205,7 @@ impl Barrier {
     /// Counts down the barrier counter.
     ///
     /// Returns `true` if the task must retry after waiting for a round reset.
+    #[allow(clippy::too_many_lines)]
     #[inline]
     fn count_down<F: FnOnce()>(
         &self,
@@ -237,6 +238,7 @@ impl Barrier {
                     state = WaitQueue::spin_until(
                         || self.state.load(Acquire),
                         |state| state.addr() & WaitQueue::LOCKED_FLAG == 0,
+                        is_sync,
                     );
                     continue;
                 }
@@ -268,6 +270,7 @@ impl Barrier {
                                 resetting = WaitQueue::spin_until(
                                     || self.state.load(Acquire),
                                     |state| state.addr() & WaitQueue::LOCKED_FLAG == 0,
+                                    is_sync,
                                 );
                                 continue;
                             }

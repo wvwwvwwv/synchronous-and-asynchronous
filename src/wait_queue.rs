@@ -290,11 +290,21 @@ impl WaitQueue {
         (anchor_ptr, offset)
     }
 
-    /// Spins for a bounded amount of time until the condition is met.
+    /// Spins for up to 32us synchronously or 1us asynchronously until the condition is met.
     #[cold]
     #[inline(never)]
-    pub(crate) fn spin_until<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(pred: P, check: C) -> R {
-        Self::spin_until_for(pred, check, Duration::from_micros(32), 2048, 32)
+    pub(crate) fn spin_until<R, P: FnMut() -> R, C: FnMut(&R) -> bool>(
+        pred: P,
+        check: C,
+        is_sync: bool,
+    ) -> R {
+        Self::spin_until_for(
+            pred,
+            check,
+            Duration::from_micros(if is_sync { 32 } else { 1 }),
+            2048,
+            32,
+        )
     }
 
     /// Waits until the condition is met.
@@ -822,7 +832,9 @@ impl Entry {
         if let Some(result) = self.try_consume_result() {
             return Poll::Ready(result);
         }
-        if let Some(result) = WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some) {
+        if let Some(result) =
+            WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some, false)
+        {
             return Poll::Ready(result);
         }
 
@@ -876,7 +888,7 @@ impl Entry {
                 return result;
             }
             if let Some(result) =
-                WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some)
+                WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some, true)
             {
                 return result;
             }

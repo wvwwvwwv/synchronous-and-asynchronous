@@ -275,7 +275,7 @@ impl Lock {
     #[inline]
     pub async fn lock_async_with<F: FnOnce()>(&self, begin_wait: F) -> bool {
         loop {
-            let (mut result, state) = self.try_lock_internal_spin();
+            let (mut result, state) = self.try_lock_internal_spin(false);
             if result == Self::ACQUIRED {
                 return true;
             } else if result == Self::POISONED {
@@ -319,7 +319,7 @@ impl Lock {
     #[inline]
     pub fn lock_sync_with<F: FnOnce()>(&self, mut begin_wait: F) -> bool {
         loop {
-            let (result, state) = self.try_lock_internal_spin();
+            let (result, state) = self.try_lock_internal_spin(true);
             if result == Self::ACQUIRED {
                 return true;
             } else if result == Self::POISONED {
@@ -467,7 +467,7 @@ impl Lock {
     #[inline]
     pub async fn share_async_with<F: FnOnce()>(&self, begin_wait: F) -> bool {
         loop {
-            let (mut result, state) = self.try_share_internal_spin();
+            let (mut result, state) = self.try_share_internal_spin(false);
             if result == Self::ACQUIRED {
                 return true;
             } else if result == Self::POISONED {
@@ -511,7 +511,7 @@ impl Lock {
     #[inline]
     pub fn share_sync_with<F: FnOnce()>(&self, mut begin_wait: F) -> bool {
         loop {
-            let (result, state) = self.try_share_internal_spin();
+            let (result, state) = self.try_share_internal_spin(true);
             if result == Self::ACQUIRED {
                 return true;
             } else if result == Self::POISONED {
@@ -606,9 +606,11 @@ impl Lock {
 
         loop {
             let (result, state) = match mode {
-                Mode::Exclusive => self.try_lock_internal_spin(),
-                Mode::Shared => self.try_share_internal_spin(),
-                Mode::WaitExclusive | Mode::WaitShared => self.try_wait_internal_spin(mode),
+                Mode::Exclusive => self.try_lock_internal_spin(is_sync),
+                Mode::Shared => self.try_share_internal_spin(is_sync),
+                Mode::WaitExclusive | Mode::WaitShared => {
+                    self.try_wait_internal_spin(mode, is_sync)
+                }
             };
             if result == Self::ACQUIRED || result == Self::POISONED {
                 Entry::set_result(pager.wait_queue().entry_ptr(), result);
@@ -779,7 +781,7 @@ impl Lock {
 
     /// Tries to acquire an exclusive lock with spin-backoff.
     #[inline]
-    fn try_lock_internal_spin(&self) -> (u8, *mut ()) {
+    fn try_lock_internal_spin(&self, is_sync: bool) -> (u8, *mut ()) {
         if self
             .state
             .compare_exchange(
@@ -795,6 +797,7 @@ impl Lock {
         WaitQueue::spin_until(
             || self.try_lock_internal(),
             |(result, _)| *result != Self::NOT_ACQUIRED,
+            is_sync,
         )
     }
 
@@ -822,7 +825,7 @@ impl Lock {
 
     /// Tries to acquire a shared lock with spin-backoff.
     #[inline]
-    fn try_share_internal_spin(&self) -> (u8, *mut ()) {
+    fn try_share_internal_spin(&self, is_sync: bool) -> (u8, *mut ()) {
         let state = self.state.load(Acquire);
         if state.addr() < Self::MAX_SHARED_OWNERS
             && self
@@ -835,6 +838,7 @@ impl Lock {
         WaitQueue::spin_until(
             || self.try_share_internal(),
             |(result, _)| *result != Self::NOT_ACQUIRED,
+            is_sync,
         )
     }
 
@@ -862,7 +866,7 @@ impl Lock {
 
     /// Tries to wait for a lock to be in a desired state with spin-backoff.
     #[inline]
-    fn try_wait_internal_spin(&self, mode: Mode) -> (u8, *mut ()) {
+    fn try_wait_internal_spin(&self, mode: Mode, is_sync: bool) -> (u8, *mut ()) {
         let (result, state) = Self::resolve_state(self.state.load(Acquire), mode);
         if result != Self::NOT_ACQUIRED {
             return (result, state);
@@ -871,6 +875,7 @@ impl Lock {
         WaitQueue::spin_until(
             || Self::resolve_state(self.state.load(Acquire), mode),
             |(result, _)| *result != Self::NOT_ACQUIRED,
+            is_sync,
         )
     }
 
@@ -897,6 +902,7 @@ impl Lock {
                         (result, state)
                     },
                     |(result, _)| *result != Self::NOT_ACQUIRED,
+                    false,
                 )
                 .1;
                 continue;

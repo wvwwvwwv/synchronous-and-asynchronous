@@ -397,6 +397,7 @@ pub(crate) trait SyncPrimitive: Sized {
                 WaitQueue::spin_until(
                     || this_ref.state().load(Acquire),
                     |state| state.addr() & WaitQueue::LOCKED_FLAG == 0,
+                    entry.is_sync(),
                 );
                 continue;
             }
