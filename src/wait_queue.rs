@@ -227,12 +227,11 @@ impl WaitQueue {
     /// Returns the entry pointer derived from the anchor pointer.
     #[inline]
     pub(crate) fn to_entry_ptr(anchor_ptr: *const u64) -> *const Entry {
-        let anchor_val = unsafe { *anchor_ptr };
+        let anchor_val = unsafe { if anchor_ptr.is_null() { 0 } else { *anchor_ptr } };
         if anchor_val == 0 {
             // No entry exists.
             return null();
         }
-
         anchor_ptr
             .map_addr(|addr| {
                 debug_assert_eq!(addr % Self::VIRTUAL_ALIGNMENT, 0);
@@ -472,11 +471,7 @@ impl Entry {
     /// The next entry is the one that precedes this entry.
     #[inline]
     pub(crate) fn next_entry_ptr(&self) -> *const Self {
-        let anchor_ptr = self.next_entry_anchor_ptr.load(Acquire);
-        if anchor_ptr.is_null() {
-            return null();
-        }
-        WaitQueue::to_entry_ptr(anchor_ptr)
+        WaitQueue::to_entry_ptr(self.next_entry_anchor_ptr.load(Acquire))
     }
 
     /// Gets a pointer to the previous entry.

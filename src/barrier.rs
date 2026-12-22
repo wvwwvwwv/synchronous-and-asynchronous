@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::pin::{Pin, pin};
-use std::ptr::{null, null_mut, without_provenance_mut};
+use std::ptr::{null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed};
@@ -205,8 +205,6 @@ impl Barrier {
     /// Counts down the barrier counter.
     ///
     /// Returns `true` if the task must retry after waiting for a round reset.
-    #[allow(clippy::too_many_lines)]
-    #[inline]
     fn count_down<F: FnOnce()>(
         &self,
         pager: &mut Pin<&mut Pager<Self>>,
@@ -252,11 +250,7 @@ impl Barrier {
 
                         // Count before publishing results; cancellation must not reclaim entries
                         // until the next round's counter has been reset.
-                        let completed_entries = if anchor_ptr.is_null() {
-                            null()
-                        } else {
-                            WaitQueue::to_entry_ptr(anchor_ptr)
-                        };
+                        let completed_entries = WaitQueue::to_entry_ptr(anchor_ptr);
                         Entry::iter_forward(completed_entries, |_, _| {
                             count += 1;
                             false
@@ -288,11 +282,7 @@ impl Barrier {
                             }
                         }
 
-                        let retrying_entries = if anchor_ptr.is_null() {
-                            null()
-                        } else {
-                            WaitQueue::to_entry_ptr(anchor_ptr)
-                        };
+                        let retrying_entries = WaitQueue::to_entry_ptr(anchor_ptr);
                         Self::complete_waiters(completed_entries, retrying_entries);
 
                         // `1` means that the task is the last one to count down the barrier.
