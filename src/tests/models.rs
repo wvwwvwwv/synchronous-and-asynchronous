@@ -1,6 +1,6 @@
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::task::{Context, Poll, Wake, Waker};
 
 use loom::sync::atomic::{AtomicBool, AtomicUsize};
@@ -9,8 +9,16 @@ use loom::thread::{spawn, yield_now};
 use crate::gate;
 use crate::lock::Mode;
 use crate::opcode::Opcode;
+use crate::sync_primitive::SyncPrimitive;
 use crate::wait_queue::{Completion, Entry, WaitQueue};
 use crate::{Barrier, Gate, Lock, Pager, Semaphore};
+
+/// Pushes an entry without spinning, since fewer interleavings are explored when a thread yields.
+fn push_entry<S: SyncPrimitive>(sync_primitive: &S, wait_queue: Pin<&WaitQueue>, opcode: Opcode) {
+    wait_queue.construct(sync_primitive, opcode, false);
+    let state = sync_primitive.state().load(Acquire);
+    assert!(sync_primitive.try_push_wait_queue_entry(wait_queue, state, |_| true));
+}
 
 #[test]
 fn lock_shared() {
@@ -130,6 +138,28 @@ fn lock_poison() {
 }
 
 #[test]
+fn poison_release() {
+    loom::model(|| {
+        let lock = Arc::new(Lock::default());
+        assert!(lock.lock_sync());
+        let mut pagers: Vec<_> = (0..3).map(|_| Box::pin(Pager::default())).collect();
+        for pager in &mut pagers {
+            assert!(lock.register_pager(&mut pager.as_mut(), Mode::Shared, true));
+        }
+        // Cancelling the oldest request links the others.
+        drop(pagers.remove(0));
+        let lock_clone = lock.clone();
+        let poison = spawn(move || lock_clone.poison_lock());
+        let released = lock.release_lock();
+        assert_ne!(lock.is_poisoned(Relaxed), released);
+        assert_ne!(poison.join().unwrap(), released);
+        for pager in &mut pagers {
+            assert_eq!(pager.as_mut().try_poll(), Ok(released));
+        }
+    });
+}
+
+#[test]
 fn barrier() {
     loom::model(move || {
         let barrier = Arc::new(Barrier::with_count(2));
@@ -193,6 +223,39 @@ fn barrier_cancel_next_round() {
             assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(false));
         }
         assert_eq!(barrier.count(Relaxed), expected);
+    });
+}
+
+#[test]
+fn barrier_cancel_detached() {
+    // The unbounded model is too large.
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound.get_or_insert(2);
+    builder.check(|| {
+        let barrier = Arc::new(Barrier::with_count(5));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut waiters: Vec<_> = (0..4).map(|_| Box::pin(barrier.wait_async())).collect();
+        for waiter in &mut waiters {
+            assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        }
+        // Cancelling the oldest waiter links the others.
+        drop(waiters.remove(0));
+        let last = {
+            let barrier = barrier.clone();
+            spawn(move || assert!(barrier.wait_sync()))
+        };
+        while barrier.count(Relaxed) == 1 {
+            yield_now();
+        }
+        // Push another entry, and cancel a waiter detached by the last arrival.
+        let next = pin!(WaitQueue::default());
+        push_entry(&*barrier, next.as_ref(), Opcode::Barrier(true));
+        drop(waiters.remove(1));
+        last.join().unwrap();
+        for mut waiter in waiters {
+            assert_eq!(waiter.as_mut().poll(&mut cx), Poll::Ready(false));
+        }
+        assert_eq!(barrier.count(Relaxed), 4);
     });
 }
 
@@ -459,4 +522,69 @@ fn wait_queue_cancel() {
             assert!(lock.is_free(Relaxed));
         });
     }
+}
+
+#[test]
+fn wait_queue_cancel_granted() {
+    // The unbounded model is too large.
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound.get_or_insert(2);
+    for index in [1, 2] {
+        builder.check(move || {
+            let lock = Arc::new(Lock::default());
+            assert!(lock.lock_sync());
+            let mut pagers: Vec<_> = (0..4).map(|_| Box::pin(Pager::default())).collect();
+            for pager in &mut pagers[..3] {
+                assert!(lock.register_pager(&mut pager.as_mut(), Mode::Shared, false));
+            }
+            let release = {
+                let lock = lock.clone();
+                spawn(move || assert!(lock.release_lock()))
+            };
+            // Push another request, and cancel one of the requests being granted.
+            push_entry(&*lock, pagers[3].wait_queue(), Opcode::Exclusive);
+            drop(pagers.remove(index));
+            release.join().unwrap();
+            for pager in &mut pagers[..2] {
+                assert_eq!(pager.as_mut().try_poll(), Ok(true));
+                assert!(lock.release_share());
+            }
+            assert_eq!(pagers[2].as_mut().try_poll(), Ok(true));
+            assert!(lock.release_lock());
+            assert!(lock.is_free(Relaxed));
+        });
+    }
+}
+
+#[test]
+fn wait_queue_cancel_poisoned() {
+    loom::model(|| {
+        let lock = Arc::new(Lock::default());
+        assert!(lock.lock_sync());
+        let mut pagers: Vec<_> = (0..5).map(|_| Box::pin(Pager::default())).collect();
+        for pager in &mut pagers[..4] {
+            assert!(lock.register_pager(&mut pager.as_mut(), Mode::Exclusive, true));
+        }
+
+        // Grant the first request and link the others.
+        assert!(lock.release_lock());
+        assert_eq!(pagers[0].as_mut().try_poll(), Ok(true));
+        let poison = {
+            let lock = lock.clone();
+            spawn(move || assert!(lock.poison_lock()))
+        };
+        // Clear the poison, push another request, and cancel a poisoned one by overwriting it.
+        while !lock.clear_poison() {
+            assert!(lock.is_locked(Relaxed) || lock.is_poisoned(Relaxed));
+            yield_now();
+        }
+        assert!(lock.try_lock().is_ok());
+        push_entry(&*lock, pagers[4].wait_queue(), Opcode::Exclusive);
+        pagers[2].set(Pager::default());
+        poison.join().unwrap();
+        assert_eq!(pagers[1].as_mut().try_poll(), Ok(false));
+        assert_eq!(pagers[3].as_mut().try_poll(), Ok(false));
+        assert!(lock.release_lock());
+        assert_eq!(pagers[4].as_mut().try_poll(), Ok(true));
+    });
 }

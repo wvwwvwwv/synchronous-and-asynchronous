@@ -1678,6 +1678,30 @@ fn wait_queue_deep_fifo() {
 }
 
 #[test]
+fn wait_queue_cancel_linked() {
+    let num_requests = if cfg!(miri) { 24 } else { 1024 };
+    let lock = Lock::new();
+    assert!(lock.lock_sync());
+    let mut pagers: Vec<_> = (0..num_requests)
+        .map(|_| Box::pin(Pager::default()))
+        .collect();
+    for (i, pager) in pagers.iter_mut().enumerate() {
+        assert!(lock.register_pager(&mut pager.as_mut(), Mode::Exclusive, i % 2 == 0));
+    }
+
+    // Grant the first request and link the others, and then cancel some of them.
+    assert!(lock.release_lock());
+    for i in 0..num_requests / 2 {
+        drop(pagers.remove(1 + (i ^ 0xB2C5_F2BB) % (pagers.len() - 1)));
+    }
+    for pager in &mut pagers {
+        assert_eq!(pager.as_mut().try_poll(), Ok(true));
+        assert!(lock.release_lock());
+    }
+    assert!(lock.is_free(Relaxed));
+}
+
+#[test]
 fn wait_queue_concurrent_cancellation() {
     fn check_and_release(lock: &Lock, check: &AtomicUsize, exclusive: bool) {
         if exclusive {

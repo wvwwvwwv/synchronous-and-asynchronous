@@ -151,7 +151,7 @@ pub(crate) trait SyncPrimitive: Sized {
 
             let data = state.addr() & WaitQueue::DATA_MASK;
             let mut transferred = 0;
-            let mut resolved_entry_ptr: *const Entry = null();
+            let mut resolved_entry_ptr = head_entry_ptr;
             let mut reset_failed = false;
 
             Entry::iter_backward(head_entry_ptr, |entry_ptr, prev_entry| {
@@ -177,25 +177,23 @@ pub(crate) trait SyncPrimitive: Sized {
                             .is_err()
                         {
                             // This entry will be processed on the next retry.
-                            Entry::entry_ref(entry_ptr).update_next_entry_anchor_ptr(null());
-                            head_entry_ptr = entry_ptr;
                             reset_failed = true;
                             return true;
                         }
 
                         // The wait queue was reset.
                         unlocked = true;
-                        resolved_entry_ptr = entry_ptr;
+                        head_entry_ptr = null();
                         true
                     } else {
+                        // Granted entries leave the wait queue one by one as the head; therefore,
+                        // none of them has a next entry when the wait queue is unlocked.
+                        Entry::entry_ref(prev_entry).update_next_entry_anchor_ptr(null());
                         transferred += acquired;
-                        resolved_entry_ptr = entry_ptr;
+                        head_entry_ptr = prev_entry;
                         false
                     }
                 } else {
-                    // Unlink those that have succeeded in acquiring shared ownership.
-                    Entry::entry_ref(entry_ptr).update_next_entry_anchor_ptr(null());
-                    head_entry_ptr = entry_ptr;
                     true
                 }
             });
@@ -238,35 +236,25 @@ pub(crate) trait SyncPrimitive: Sized {
                     .map_addr(|addr| addr + transferred);
             }
 
-            let (mut async_head, mut async_tail): (*const Entry, *const Entry) = (null(), null());
-            let mut tail_skipped = false;
-            Entry::iter_forward(resolved_entry_ptr, |entry_ptr, _| {
+            // Entries between the previous head and the current head have been granted.
+            while resolved_entry_ptr != head_entry_ptr {
+                let entry_ptr = resolved_entry_ptr;
                 let entry = Entry::entry_ref(entry_ptr);
+                debug_assert!(entry.next_entry_anchor_ptr().is_null());
+                resolved_entry_ptr = entry.prev_entry_ptr();
                 if entry.is_sync() {
                     // Synchronous entries can be signalled immediately.
                     Entry::set_result(entry_ptr, 0);
-                    tail_skipped = true;
                 } else {
-                    if async_tail.is_null() {
-                        async_head = entry_ptr;
-                    } else if tail_skipped {
+                    if !async_entries.is_null() {
                         let anchor =
-                            unsafe { (*Entry::to_wait_queue_ptr(entry_ptr)).anchor_ptr().0 };
-                        Entry::entry_ref(async_tail).update_next_entry_anchor_ptr(anchor);
+                            unsafe { (*Entry::to_wait_queue_ptr(async_entries)).anchor_ptr().0 };
+                        // `Entry::unlink` must not find the entry linked to both sides.
+                        entry.update_prev_entry_ptr(null());
+                        entry.update_next_entry_anchor_ptr(anchor);
                     }
-                    async_tail = entry_ptr;
-                    tail_skipped = false;
+                    async_entries = entry_ptr;
                 }
-                false
-            });
-            if !async_tail.is_null() {
-                let anchor = if async_entries.is_null() {
-                    null()
-                } else {
-                    unsafe { (*Entry::to_wait_queue_ptr(async_entries)).anchor_ptr().0 }
-                };
-                Entry::entry_ref(async_tail).update_next_entry_anchor_ptr(anchor);
-                async_entries = async_head;
             }
         }
 
@@ -410,7 +398,12 @@ pub(crate) trait SyncPrimitive: Sized {
             {
                 continue;
             }
-            let (state, removed, head) = this_ref.remove_wait_queue_entry(locked, entry_ptr);
+            let (state, removed, head) = if !is_barrier && Entry::unlink(entry_ptr) {
+                // No need to iterate over entries.
+                (locked, true, null())
+            } else {
+                this_ref.remove_wait_queue_entry(locked, entry_ptr)
+            };
             if state.addr() & WaitQueue::LOCKED_FLAG != 0 {
                 if is_barrier {
                     #[allow(deprecated)]

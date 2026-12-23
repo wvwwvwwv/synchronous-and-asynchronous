@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::ptr::{null_mut, without_provenance_mut};
+use std::ptr::{null, null_mut, without_provenance_mut};
 #[cfg(not(feature = "loom"))]
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release};
@@ -880,15 +880,26 @@ impl Lock {
     }
 
     /// Poisons the lock.
+    ///
+    /// The poison can be cleared and a new wait queue can form before the detached entries are
+    /// finalized; therefore, their previous entries are cleared beforehand, since
+    /// [`Entry::unlink`] must not find them linked to both sides.
+    #[cold]
+    #[inline] // Avoids another copy of `process_wait_queue` in this crate.
     fn poison_lock_internal(&self, mut state: *mut ()) -> bool {
+        let mut processing = false;
         loop {
             if state.addr() == Self::POISONED_STATE
                 || state.addr() & WaitQueue::DATA_MASK != WaitQueue::DATA_MASK
             {
+                if processing {
+                    // The lock was released in the meantime.
+                    self.process_wait_queue(state, null());
+                }
                 // Already poisoned or the lock is not in the exclusive locked state.
                 return false;
             }
-            if state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
+            if !processing && state.addr() & WaitQueue::LOCKED_FLAG == WaitQueue::LOCKED_FLAG {
                 // This only happens when an asynchronous task is being cancelled.
                 state = WaitQueue::spin_until(
                     || {
@@ -908,16 +919,35 @@ impl Lock {
                 continue;
             }
 
+            if !processing && state.addr() & WaitQueue::ADDR_MASK != 0 {
+                // Lock the wait queue; the lock stays locked until the entries can be detached.
+                let next_state = state.map_addr(|addr| addr | WaitQueue::LOCKED_FLAG);
+                if let Err(new_state) = self
+                    .state
+                    .compare_exchange(state, next_state, AcqRel, Relaxed)
+                {
+                    state = new_state;
+                    continue;
+                }
+                let anchor_ptr = WaitQueue::to_anchor_ptr(state);
+                Entry::iter_forward(WaitQueue::to_entry_ptr(anchor_ptr), |entry_ptr, _| {
+                    Entry::entry_ref(entry_ptr).update_prev_entry_ptr(null());
+                    false
+                });
+                state = next_state;
+                processing = true;
+            }
+
             match self.state.compare_exchange(
                 state,
                 without_provenance_mut(Self::POISONED_STATE),
                 AcqRel,
-                Relaxed,
+                Acquire,
             ) {
                 Ok(prev_state) => {
                     // A possible data race where the lock is poisoned while another task is still
                     // processing the wait queue is prevented by the wait queue processing logic.
-                    debug_assert_eq!(prev_state.addr() & WaitQueue::LOCKED_FLAG, 0);
+                    debug_assert_eq!(prev_state.addr() & WaitQueue::LOCKED_FLAG != 0, processing);
                     let anchor_ptr = WaitQueue::to_anchor_ptr(prev_state);
                     if !anchor_ptr.is_null() {
                         let tail_entry_ptr = WaitQueue::to_entry_ptr(anchor_ptr);

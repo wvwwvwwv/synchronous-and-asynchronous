@@ -63,7 +63,7 @@ pub(crate) struct Entry {
     /// Points to the entry that follows this entry or the head of the wait queue.
     ///
     /// If the latter, implying that the entry has no previous entry, [`Self::HEAD_PTR`] is set to
-    /// the pointer.
+    /// the pointer. The same applies to a pointer to the [`Completion`] of a detached entry.
     prev_entry_ptr: AtomicPtr<Self>,
     /// Operation type.
     opcode: Opcode,
@@ -122,6 +122,7 @@ enum Notification {
 const _WAIT_QUEUE_ALIGN_ASSERT: () = assert!(align_of::<WaitQueue>() == 8);
 const _ENTRY_ALIGN_ASSERT: () = assert!(align_of::<Entry>() == 8);
 const _ENTRY_SIZE_ASSERT: () = assert!(size_of::<Entry>() <= WaitQueue::VIRTUAL_ALIGNMENT / 2);
+const _COMPLETION_ALIGN_ASSERT: () = assert!(align_of::<Completion>() > Entry::HEAD_PTR);
 
 impl WaitQueue {
     /// Virtual alignment of the wait queue.
@@ -423,7 +424,8 @@ impl Entry {
     /// Indicates that a [`Completion`] is borrowed for cooperative [`Entry`] list processing.
     const COMPLETION_BORROWED: u16 = 1_u16 << (u8::BITS + 4);
 
-    /// Indicates that the `prev_entry_ptr` field points to the head of the wait queue.
+    /// Indicates that the `prev_entry_ptr` field points to the head of the wait queue, or to a
+    /// [`Completion`] if the entry is detached.
     const HEAD_PTR: usize = 1;
 
     /// Returns a reference to the [`Entry`].
@@ -535,6 +537,33 @@ impl Entry {
 
         Self::entry_ref(prev_entry_ptr).update_next_entry_anchor_ptr(null());
         prev_entry_ptr
+    }
+
+    /// Unlinks an entry that is linked to both its previous and next entries.
+    ///
+    /// Returns `false` if the entry is the head, has not been linked yet, or is no longer in the
+    /// wait queue: a detached entry never has both a previous and a next entry. The wait queue must
+    /// be locked, and the entry must not be a barrier entry since those are detached while linked.
+    #[inline]
+    pub(crate) fn unlink(entry_ptr: *const Self) -> bool {
+        let entry = Self::entry_ref(entry_ptr);
+        // The next entry must be read first: a detached entry can be linked to a next entry again,
+        // but only after its previous entry has been cleared.
+        let next_entry_anchor_ptr = entry.next_entry_anchor_ptr();
+        if next_entry_anchor_ptr.is_null() {
+            return false;
+        }
+        let prev_entry_ptr = entry.prev_entry_ptr();
+        if prev_entry_ptr.is_null() {
+            return false;
+        }
+
+        let next_entry_ptr = WaitQueue::to_entry_ptr(next_entry_anchor_ptr);
+        debug_assert_eq!(Self::entry_ref(prev_entry_ptr).next_entry_ptr(), entry_ptr);
+        debug_assert_eq!(Self::entry_ref(next_entry_ptr).prev_entry_ptr(), entry_ptr);
+        Self::entry_ref(prev_entry_ptr).update_next_entry_anchor_ptr(next_entry_anchor_ptr);
+        Self::entry_ref(next_entry_ptr).update_prev_entry_ptr(prev_entry_ptr);
+        true
     }
 
     /// Sets a pointer to the previous entry and returns any cached head pointer.
@@ -709,7 +738,11 @@ impl Entry {
         }
 
         // `COMPLETION_BORROWED` pins the `Completion`; the entry cannot be finalized when pinned.
-        let completion = unsafe { &*self.prev_entry_ptr.load(Relaxed).cast::<Completion>() };
+        let completion_ptr = self
+            .prev_entry_ptr
+            .load(Relaxed)
+            .map_addr(|addr| addr & !Self::HEAD_PTR);
+        let completion = unsafe { &*completion_ptr.cast::<Completion>() };
         completion.lock.fetch_add(2, Relaxed);
         let borrowed = CompletionBorrow(completion);
         self.state.fetch_and(!Self::COMPLETION_BORROWED, Release);
@@ -958,12 +991,14 @@ impl Completion {
     /// The cursor lock rejects helpers until the entire list is published. `prev_entry_ptr` is
     /// unused once detached and stores a pointer to this [`Completion`].
     pub(crate) fn prepare(self: Pin<&Self>, head: *const Entry) -> usize {
+        let completion_ptr = from_ref(self.get_ref())
+            .cast::<Entry>()
+            .cast_mut()
+            .map_addr(|addr| addr | Entry::HEAD_PTR);
         let mut count = 0;
         Entry::iter_forward(head, |entry_ptr, _| {
             let entry = Entry::entry_ref(entry_ptr);
-            entry
-                .prev_entry_ptr
-                .store(from_ref(self.get_ref()).cast::<Entry>().cast_mut(), Relaxed);
+            entry.prev_entry_ptr.store(completion_ptr, Relaxed);
             entry.state.fetch_or(Entry::COMPLETION_SET, Release);
             count += 1;
             false
