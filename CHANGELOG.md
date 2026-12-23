@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.6.10
+
+* Minimize spin-backoff in a wait queue.
+
 ## 5.6.9
 
 * Reduce asynchronous spin-backoff from 32us to 1us.

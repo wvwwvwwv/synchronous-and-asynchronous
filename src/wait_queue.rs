@@ -827,16 +827,13 @@ impl Entry {
         if let Some(result) = self.try_consume_result() {
             return Poll::Ready(result);
         }
-        if let Some(result) =
-            WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some, false)
-        {
-            return Poll::Ready(result);
-        }
 
         let state = self.state.load(Acquire);
         if state & Self::RESULT_SET == Self::RESULT_SET {
-            // No need to install the waker.
-            if let Some(result) = self.try_consume_result() {
+            // No need to install the waker since the result is being finalized.
+            if let Some(result) =
+                WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some, false)
+            {
                 return Poll::Ready(result);
             }
             cx.waker().wake_by_ref();
@@ -882,15 +879,15 @@ impl Entry {
             if let Some(result) = self.try_consume_result() {
                 return result;
             }
-            if let Some(result) =
-                WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some, true)
-            {
-                return result;
-            }
 
             let state = self.state.load(Acquire);
             if state & Self::RESULT_SET == Self::RESULT_SET {
-                // No need to install the thread.
+                // No need to install the thread since the result is being finalized.
+                if let Some(result) =
+                    WaitQueue::spin_until(|| self.try_consume_result(), Option::is_some, true)
+                {
+                    return result;
+                }
                 continue;
             }
 
@@ -904,7 +901,7 @@ impl Entry {
                 continue;
             }
 
-            let panicked = Self::contain_unwind(AssertUnwindSafe(|| {
+            if Self::contain_unwind(AssertUnwindSafe(|| {
                 unsafe {
                     (*thread.get()).replace(current_thread());
                 }
@@ -914,9 +911,7 @@ impl Entry {
                     // The result has not been set, so the thread will be signaled once it is.
                     park_thread();
                 }
-            }));
-            if panicked {
-                // Retry result polling even if thread-handle initialization fails.
+            })) {
                 spin_loop();
             }
         }

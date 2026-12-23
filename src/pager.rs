@@ -105,10 +105,23 @@ impl<'s, S: SyncResult> Pager<'s, S> {
     /// ```
     #[inline]
     pub async fn poll_async(self: &mut Pin<&mut Pager<'s, S>>) -> S::Result {
-        if !self.is_registered() {
+        let wait_queue = self.wait_queue();
+        let entry = Entry::entry_ref(wait_queue.entry_ptr());
+
+        if !wait_queue.is_pollable() {
             return S::to_result(0, Some(Error::NotRegistered));
+        } else if entry.is_sync() {
+            return S::to_result(0, Some(Error::WrongMode));
+        } else if let Some(result) = entry.try_consume_result() {
+            return S::to_result(result, None);
         }
-        let result = self.wait_queue().await;
+
+        if let Some(result) =
+            WaitQueue::spin_until(|| entry.try_consume_result(), Option::is_some, false)
+        {
+            return S::to_result(result, None);
+        }
+        let result = wait_queue.await;
         if result == Entry::ERROR_WRONG_MODE {
             return S::to_result(result, Some(Error::WrongMode));
         }
@@ -139,10 +152,23 @@ impl<'s, S: SyncResult> Pager<'s, S> {
     /// ```
     #[inline]
     pub fn poll_sync(self: &mut Pin<&mut Pager<'s, S>>) -> S::Result {
-        if !self.is_registered() {
+        let wait_queue = self.wait_queue();
+        let entry = Entry::entry_ref(wait_queue.entry_ptr());
+
+        if !wait_queue.is_pollable() {
             return S::to_result(0, Some(Error::NotRegistered));
+        } else if !entry.is_sync() {
+            return S::to_result(0, Some(Error::WrongMode));
+        } else if let Some(result) = entry.try_consume_result() {
+            return S::to_result(result, None);
         }
-        let result = Entry::entry_ref(self.wait_queue().entry_ptr()).poll_result_sync();
+
+        if let Some(result) =
+            WaitQueue::spin_until(|| entry.try_consume_result(), Option::is_some, true)
+        {
+            return S::to_result(result, None);
+        }
+        let result = entry.poll_result_sync();
         if result == Entry::ERROR_WRONG_MODE {
             return S::to_result(result, Some(Error::WrongMode));
         }

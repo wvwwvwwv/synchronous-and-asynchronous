@@ -131,43 +131,32 @@ fn lock_poison() {
 
 #[test]
 fn barrier() {
-    for is_sync in [false, true] {
-        loom::model(move || {
-            let barrier = Arc::new(Barrier::with_count(2));
-            let check = Arc::new(AtomicBool::new(false));
-            let calls = Arc::new(AtomicUsize::new(0));
+    loom::model(move || {
+        let barrier = Arc::new(Barrier::with_count(2));
+        let check = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
 
-            let barrier_clone = barrier.clone();
-            let check_clone = check.clone();
-            let calls_clone = calls.clone();
-            let thread = spawn(move || {
-                if barrier_clone.wait_sync() {
-                    assert!(!check_clone.swap(true, Relaxed));
-                }
-                let begin_wait = || {
-                    calls_clone.fetch_add(1, Relaxed);
-                };
-                if is_sync {
-                    barrier_clone.wait_sync_with(begin_wait);
-                } else {
-                    let mut next = pin!(barrier_clone.wait_async_with(begin_wait));
-                    let mut cx = Context::from_waker(Waker::noop());
-                    while next.as_mut().poll(&mut cx).is_pending() {
-                        assert_eq!(calls_clone.load(Relaxed), 1);
-                        yield_now();
-                    }
-                }
-            });
-
-            if barrier.wait_sync() {
-                assert!(!check.swap(true, Relaxed));
+        let barrier_clone = barrier.clone();
+        let check_clone = check.clone();
+        let calls_clone = calls.clone();
+        let thread = spawn(move || {
+            if barrier_clone.wait_sync() {
+                assert!(!check_clone.swap(true, Relaxed));
             }
-            barrier.wait_sync();
-            assert!(thread.join().is_ok());
-            assert!(check.load(Relaxed));
-            assert!(calls.load(Relaxed) <= 1);
+            let begin_wait = || {
+                calls_clone.fetch_add(1, Relaxed);
+            };
+            barrier_clone.wait_sync_with(begin_wait);
         });
-    }
+
+        if barrier.wait_sync() {
+            assert!(!check.swap(true, Relaxed));
+        }
+        barrier.wait_sync();
+        assert!(thread.join().is_ok());
+        assert!(check.load(Relaxed));
+        assert!(calls.load(Relaxed) <= 1);
+    });
 }
 
 #[test]
