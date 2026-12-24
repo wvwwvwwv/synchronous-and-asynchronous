@@ -106,11 +106,12 @@ impl<'s, S: SyncResult> Pager<'s, S> {
     #[inline]
     pub async fn poll_async(self: &mut Pin<&mut Pager<'s, S>>) -> S::Result {
         let wait_queue = self.wait_queue();
-        let entry = Entry::entry_ref(wait_queue.entry_ptr());
-
         if !wait_queue.is_pollable() {
             return S::to_result(0, Some(Error::NotRegistered));
-        } else if entry.is_sync() {
+        }
+
+        let entry = Entry::entry_ref(wait_queue.entry_ptr());
+        if entry.is_sync() {
             return S::to_result(0, Some(Error::WrongMode));
         } else if let Some(result) = entry.try_consume_result() {
             return S::to_result(result, None);
@@ -153,11 +154,12 @@ impl<'s, S: SyncResult> Pager<'s, S> {
     #[inline]
     pub fn poll_sync(self: &mut Pin<&mut Pager<'s, S>>) -> S::Result {
         let wait_queue = self.wait_queue();
-        let entry = Entry::entry_ref(wait_queue.entry_ptr());
-
         if !wait_queue.is_pollable() {
             return S::to_result(0, Some(Error::NotRegistered));
-        } else if !entry.is_sync() {
+        }
+
+        let entry = Entry::entry_ref(wait_queue.entry_ptr());
+        if !entry.is_sync() {
             return S::to_result(0, Some(Error::WrongMode));
         } else if let Some(result) = entry.try_consume_result() {
             return S::to_result(result, None);

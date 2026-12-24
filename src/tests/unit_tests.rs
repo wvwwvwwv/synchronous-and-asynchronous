@@ -788,6 +788,16 @@ async fn gate_workload(num_tasks: usize, num_iters: usize, pager_mode: bool) {
 }
 
 #[test]
+fn pager_not_registered() {
+    let mut pager = pin!(Pager::<Gate>::default());
+    assert_eq!(pager.poll_sync(), Err(gate::Error::NotRegistered));
+    assert_eq!(
+        futures::executor::block_on(pager.poll_async()),
+        Err(gate::Error::NotRegistered)
+    );
+}
+
+#[test]
 fn pager_drop() {
     for is_sync in [false, true] {
         let lock = Lock::default();
