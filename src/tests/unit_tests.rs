@@ -856,6 +856,22 @@ fn pager_drop() {
     }
 }
 
+#[test]
+fn pager_drop_wait_only() {
+    for (mode, is_sync) in [(Mode::WaitExclusive, false), (Mode::WaitShared, true)] {
+        let lock_ptr = Box::into_raw(Box::new(Lock::new()));
+        let lock = unsafe { &*lock_ptr };
+        let mut pager = Box::pin(Pager::default());
+        assert!(lock.lock_sync());
+        assert!(lock.register_pager(&mut pager.as_mut(), mode, is_sync));
+        assert!(lock.release_lock());
+
+        // The pager has not acquired the lock: dropping it must not access the lock.
+        drop(unsafe { Box::from_raw(lock_ptr) });
+        drop(pager);
+    }
+}
+
 #[cfg_attr(miri, ignore = "Tokio is not compatible with Miri")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn lock_chaos() {

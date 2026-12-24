@@ -368,7 +368,6 @@ pub(crate) trait SyncPrimitive: Sized {
         let entry = Entry::entry_ref(entry_ptr);
         let opcode = entry.opcode();
         let is_barrier = matches!(opcode, Opcode::Barrier(_));
-        let this_ref: &Self = entry.sync_primitive_ref();
 
         let result = loop {
             entry.help_completion();
@@ -376,6 +375,7 @@ pub(crate) trait SyncPrimitive: Sized {
                 break result;
             }
 
+            let this_ref: &Self = entry.sync_primitive_ref();
             let state = this_ref.state().load(Acquire);
             if state.addr() & WaitQueue::ADDR_MASK == 0 {
                 // Already detached, possibly before its completion context was published.
@@ -421,7 +421,9 @@ pub(crate) trait SyncPrimitive: Sized {
             break entry.acknowledge_result_sync();
         };
 
-        if result == 0 && !is_barrier {
+        // The primitive may already have been freed if the entry did not acquire anything.
+        if result == 0 && opcode.acquired_count() != 0 {
+            let this_ref: &Self = entry.sync_primitive_ref();
             this_ref.release_loop(this_ref.state().load(Acquire), opcode);
         }
     }
