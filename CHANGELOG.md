@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.6.11
+
+* Fix a null-pointer dereference: [`#10`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/8) by [`earnifysu`](https://github.com/earnifysu).
+* Optimize `Future` cancellation: [`#9`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/9) by [`earnifysu`](https://github.com/earnifysu).
+
 ## 5.6.10
 
 * Minimize spin-backoff in a wait queue.
@@ -10,7 +15,7 @@
 
 ## 5.6.8
 
-* Optimize wait queue handling: [`#8`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/8) by [`earnifysu`](https://github.com/earnifysu)
+* Optimize wait queue handling: [`#8`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/8) by [`earnifysu`](https://github.com/earnifysu).
 
 ## 5.6.7 
 
