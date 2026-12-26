@@ -421,7 +421,8 @@ pub(crate) trait SyncPrimitive: Sized {
             break entry.acknowledge_result_sync();
         };
 
-        // The primitive may already have been freed if the entry did not acquire anything.
+        // The primitive may already have been freed if the entry did not acquire anything and it
+        // outlives the primitive, e.g., by transmuting a reference to the primitive.
         if result == 0 && opcode.acquired_count() != 0 {
             let this_ref: &Self = entry.sync_primitive_ref();
             this_ref.release_loop(this_ref.state().load(Acquire), opcode);

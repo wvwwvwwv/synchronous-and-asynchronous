@@ -401,6 +401,6 @@ impl SyncResult for Barrier {
 
     #[inline]
     fn to_result(result: u8, pager_error: Option<pager::Error>) -> Self::Result {
-        pager_error.map_or_else(|| Ok(result == 1), Err)
+        pager_error.map_or(Ok(result == 1), Err)
     }
 }

@@ -647,6 +647,6 @@ impl SyncResult for Semaphore {
 
     #[inline]
     fn to_result(_: u8, pager_error: Option<pager::Error>) -> Self::Result {
-        pager_error.map_or_else(|| Ok(()), Err)
+        pager_error.map_or(Ok(()), Err)
     }
 }

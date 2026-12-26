@@ -1,8 +1,12 @@
 # Changelog
 
+## 5.6.12
+
+* More protection against misused primitives in unsafe code: [`#11`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/11) by [`earnifysu`](https://github.com/earnifysu).
+
 ## 5.6.11
 
-* Fix a null-pointer dereference: [`#10`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/8) by [`earnifysu`](https://github.com/earnifysu).
+* Fix a null-pointer dereference: [`#10`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/10) by [`earnifysu`](https://github.com/earnifysu).
 * Optimize `Future` cancellation: [`#9`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/9) by [`earnifysu`](https://github.com/earnifysu).
 
 ## 5.6.10
