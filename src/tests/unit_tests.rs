@@ -1282,7 +1282,7 @@ fn unbounded_gate() {
         cancelled: cancelled.clone(),
         on_drop: false,
     }));
-    let mut notifier = Box::pin(gate.enter_async());
+    let mut notifier = pin!(gate.enter_async());
     assert!(
         notifier
             .as_mut()

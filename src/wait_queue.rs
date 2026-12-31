@@ -1348,8 +1348,8 @@ mod unwind_tests {
         let mut second_cx = Context::from_waker(&second_waker);
         let lock = Lock::new();
         assert!(lock.lock_sync());
-        let mut first_future = Box::pin(lock.share_async());
-        let mut second_future = Box::pin(lock.share_async());
+        let mut first_future = pin!(lock.share_async());
+        let mut second_future = pin!(lock.share_async());
         assert!(first_future.as_mut().poll(&mut first_cx).is_pending());
         assert!(second_future.as_mut().poll(&mut second_cx).is_pending());
         first.always_fail_wake.store(true, Relaxed);
