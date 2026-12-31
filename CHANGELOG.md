@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.7.0
+
+* Identical to 5.6.12, version bumped since changes in 5.6.12 semantically alter internal behavior.
+
 ## 5.6.12
 
 * More protection against misused primitives in unsafe code: [`#11`](https://codeberg.org/wvwwvwwv/synchronous-and-asynchronous/pulls/11) by [`earnifysu`](https://github.com/earnifysu).
