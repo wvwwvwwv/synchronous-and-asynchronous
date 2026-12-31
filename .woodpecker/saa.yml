@@ -56,7 +56,7 @@ steps:
       CARGO_TERM_COLOR: always
       MIRIFLAGS: "-Zmiri-strict-provenance"
     commands:
-      - rustup default nightly 
+      - rustup default nightly
       - rustup component add miri
       - cargo miri test
   loom:
