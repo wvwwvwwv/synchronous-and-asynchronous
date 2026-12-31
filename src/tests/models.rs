@@ -213,12 +213,12 @@ fn barrier_cancel_next_round() {
         let expected = barrier.count(Relaxed);
         assert!(expected == 1 || expected == 2);
         let mut cx = Context::from_waker(Waker::noop());
-        let mut first = Box::pin(barrier.wait_async());
+        let mut first = pin!(barrier.wait_async());
         if expected == 1 {
             assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(true));
         } else {
             assert!(first.as_mut().poll(&mut cx).is_pending());
-            let mut last = Box::pin(barrier.wait_async());
+            let mut last = pin!(barrier.wait_async());
             assert_eq!(last.as_mut().poll(&mut cx), Poll::Ready(true));
             assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(false));
         }
@@ -401,7 +401,7 @@ fn cancel_oldest() {
         let lock = Arc::new(Lock::default());
         assert!(lock.share_sync());
         let mut writer = Box::pin(Pager::default());
-        let mut reader = Box::pin(Pager::default());
+        let mut reader = pin!(Pager::default());
         assert!(lock.register_pager(&mut writer.as_mut(), Mode::Exclusive, true));
         assert!(lock.register_pager(&mut reader.as_mut(), Mode::Shared, false));
         let release = {
@@ -473,8 +473,8 @@ fn wait_queue_push() {
     loom::model(|| {
         let lock = Arc::new(Lock::default());
         assert!(lock.lock_sync());
-        let mut first = Box::pin(Pager::default());
-        let mut second = Box::pin(Pager::default());
+        let mut first = pin!(Pager::default());
+        let mut second = pin!(Pager::default());
         assert!(lock.register_pager(&mut first.as_mut(), Mode::Exclusive, false));
         assert!(lock.register_pager(&mut second.as_mut(), Mode::Exclusive, true));
 
