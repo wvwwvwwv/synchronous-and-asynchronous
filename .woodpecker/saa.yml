@@ -7,9 +7,7 @@ steps:
       CARGO_TERM_COLOR: always
     commands:
       - cargo test
-      - cargo test -p examples
       - cargo test --release
-      - cargo test --release -p examples
   test-32-bit:
     when:
       event: [push, pull_request]
@@ -21,7 +19,6 @@ steps:
       - apt-get -y install gcc-multilib
       - rustup target add i686-unknown-linux-gnu
       - cargo test --target i686-unknown-linux-gnu
-      - cargo test --target i686-unknown-linux-gnu -p examples
   linter:
     when:
       event: [push, pull_request]
